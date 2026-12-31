@@ -1,49 +1,11 @@
 (() => {
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const SPRING_CURVE =
+  const finePointer = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  const SPRING =
     "linear(0, 0.0213, 0.0739, 0.1443, 0.2235, 0.305, 0.3849, 0.4606, 0.5305, 0.594, 0.6508, 0.7011, 0.7452, 0.7836, 0.8168, 0.8454, 0.8699, 0.8907, 0.9084, 0.9234, 0.9361, 0.9467, 0.9557, 0.9632, 0.9694, 0.9747, 0.979, 0.9826, 0.9857, 0.9882, 0.9902, 0.992, 0.9934, 0.9946, 0.9955, 0.9963, 1)";
-  const EASE_STANDARD = "cubic-bezier(0.22, 1, 0.36, 1)";
+  const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)";
 
-  /* ===== 1. Arc UI 物理按压弹簧按钮引擎（尺寸自适应深度 + 可中断回弹） ===== */
-  function attachArcButtons() {
-    document.querySelectorAll(".arc-btn").forEach((btn) => {
-      if (btn.dataset.arcBound) return;
-      btn.dataset.arcBound = "1";
-      let anim = null;
-
-      const pressScaleFor = () => {
-        const w = btn.offsetWidth || 100;
-        if (w <= 58) return 0.94;
-        if (w > 220) return 0.986;
-        return 0.97;
-      };
-
-      const animateScale = (target, duration, easing) => {
-        if (reducedMotion || typeof btn.animate !== "function") return;
-        const current = getComputedStyle(btn).transform;
-        if (anim) anim.cancel();
-        anim = btn.animate(
-          [
-            { transform: current === "none" ? "scale(1)" : current },
-            { transform: `scale(${target})` },
-          ],
-          { duration, easing, fill: "forwards" }
-        );
-      };
-
-      btn.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0 && e.pointerType === "mouse") return;
-        animateScale(pressScaleFor(), 90, EASE_STANDARD);
-      });
-
-      const release = () => animateScale(1, 260, SPRING_CURVE);
-      btn.addEventListener("pointerup", release);
-      btn.addEventListener("pointerleave", release);
-      btn.addEventListener("pointercancel", release);
-    });
-  }
-
-  /* ===== 2. Arc UI Morphing 按钮宽度弹簧变形 ===== */
+  /* ===== 1. Arc UI Morphing 按钮宽度弹簧 ===== */
   function morphButtonText(buttonEl, textEl, nextText) {
     if (!buttonEl || !textEl || textEl.textContent === nextText) return;
     const slot = buttonEl.querySelector(".arc-morph-slot");
@@ -51,26 +13,68 @@
       textEl.textContent = nextText;
       return;
     }
-    const prevWidth = slot.getBoundingClientRect().width;
+    const prevW = slot.getBoundingClientRect().width;
     textEl.textContent = nextText;
-    const nextWidth = slot.getBoundingClientRect().width;
-
-    if (Math.abs(nextWidth - prevWidth) > 0.5) {
-      slot.animate(
-        [{ width: `${prevWidth}px` }, { width: `${nextWidth}px` }],
-        { duration: 280, easing: SPRING_CURVE }
-      );
+    const nextW = slot.getBoundingClientRect().width;
+    if (Math.abs(nextW - prevW) > 0.5) {
+      slot.animate([{ width: `${prevW}px` }, { width: `${nextW}px` }], { duration: 240, easing: SPRING });
     }
     textEl.animate(
-      [
-        { opacity: 0, transform: "translateY(4px) scale(0.96)", filter: "blur(1.5px)" },
-        { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
-      ],
-      { duration: 200, easing: EASE_STANDARD }
+      [{ opacity: 0, transform: "translate3d(0,4px,0)" }, { opacity: 1, transform: "translate3d(0,0,0)" }],
+      { duration: 180, easing: EASE_OUT }
     );
   }
 
-  /* ===== 3. Arc UI 弹簧滑行分段器 (Segmented Control) ===== */
+  /* ===== 2. 顶部极细阅读进度光丝（被动 scroll + rAF 合并 + 纯 GPU scaleX） ===== */
+  function initScrollLine() {
+    const line = document.getElementById("scroll-line");
+    if (!line || reducedMotion) return;
+    let ticking = false;
+    const update = () => {
+      ticking = false;
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      const pct = max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
+      line.style.transform = `scaleX(${pct.toFixed(4)})`;
+    };
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (!ticking) {
+          ticking = true;
+          requestAnimationFrame(update);
+        }
+      },
+      { passive: true }
+    );
+  }
+
+  /* ===== 3. 卡片局部 GPU 聚光灯（仅细指针，仅写独立子层 transform，零父级 CSS 变量重算） ===== */
+  function initSpotlights() {
+    if (!finePointer || reducedMotion) return;
+    document.querySelectorAll(".spotlight-card").forEach((card) => {
+      const spot = card.querySelector(".card-spot");
+      if (!spot) return;
+      let rect = null;
+      card.addEventListener("pointerenter", () => {
+        rect = card.getBoundingClientRect();
+      });
+      card.addEventListener(
+        "pointermove",
+        (e) => {
+          if (!rect) rect = card.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const y = e.clientY - rect.top;
+          spot.style.transform = `translate3d(${x}px,${y}px,0)`;
+        },
+        { passive: true }
+      );
+      card.addEventListener("pointerleave", () => {
+        rect = null;
+      });
+    });
+  }
+
+  /* ===== 4. Arc UI 弹簧滑行分段器 ===== */
   const segControllers = new Map();
 
   function initSegmentedControls() {
@@ -78,7 +82,7 @@
       const key = root.getAttribute("data-segmented");
       const indicator = root.querySelector(".arc-seg-indicator");
       const buttons = Array.from(root.querySelectorAll(".arc-seg-btn"));
-      if (!indicator || buttons.length === 0) return;
+      if (!indicator || !buttons.length) return;
 
       const moveIndicator = (btn, instant = false) => {
         const left = btn.offsetLeft;
@@ -86,12 +90,12 @@
         if (instant || reducedMotion) {
           const prev = indicator.style.transition;
           indicator.style.transition = "none";
-          indicator.style.transform = `translateX(${left}px)`;
+          indicator.style.transform = `translate3d(${left}px,0,0)`;
           indicator.style.width = `${width}px`;
           void indicator.offsetWidth;
           indicator.style.transition = prev;
         } else {
-          indicator.style.transform = `translateX(${left}px)`;
+          indicator.style.transform = `translate3d(${left}px,0,0)`;
           indicator.style.width = `${width}px`;
         }
       };
@@ -114,12 +118,11 @@
           moveIndicator(active, true);
         }).observe(root);
       }
-
       segControllers.set(key, { root, buttons, setActive, moveIndicator });
     });
   }
 
-  /* ===== 4. 滚屏入场编排 ===== */
+  /* ===== 5. 滚屏入场编排 ===== */
   function initReveals() {
     const els = document.querySelectorAll(".reveal");
     if (reducedMotion || typeof IntersectionObserver === "undefined") {
@@ -128,19 +131,19 @@
     }
     const io = new IntersectionObserver(
       (entries) => {
-        entries.forEach((entry) => {
+        for (const entry of entries) {
           if (entry.isIntersecting) {
             entry.target.classList.add("in-view");
             io.unobserve(entry.target);
           }
-        });
+        }
       },
-      { threshold: 0.08, rootMargin: "0px 0px -30px 0px" }
+      { threshold: 0.06, rootMargin: "0px 0px -24px 0px" }
     );
     els.forEach((el) => io.observe(el));
   }
 
-  /* ===== 5. 实车交互界面状态管理（纯视觉联动，无合成音效打扰） ===== */
+  /* ===== 6. 实车交互界面状态（精准局部更新 + 视口/后台自动休眠，0 空转 CPU） ===== */
   const TRACKS = [
     {
       title: "晴天",
@@ -188,96 +191,169 @@
   let playing = true;
   let likedSet = new Set([0]);
   let carPlayAudioSource = true;
+  let cockpitInView = false;
   let progressTimer = null;
+  let lastActiveLyricIdx = -1;
 
+  // 缓存 DOM 引用，避免播放期间反复 querySelectorAll
   const huScreen = document.getElementById("hu-screen");
   const huDisplay = document.getElementById("hu-display");
   const iosCarPlay = document.getElementById("ios-carplay");
+  const railBtnMap = document.getElementById("rail-btn-map");
+  const railBtnCp = document.getElementById("rail-btn-cp");
+  const btnCpDashToggle = document.getElementById("btn-cp-dash-toggle");
+  const paneCarplay = document.querySelector(".pane-carplay");
+  const paneAmap = document.querySelector(".pane-amap");
+  const viewTri = document.querySelector('.hu-view[data-hu-view="tri-desktop"]');
+  const viewFull = document.querySelector('.hu-view[data-hu-view="music-full"]');
+  const sourcePill = document.getElementById("cp-source-pill");
+  const sourceBtn = document.getElementById("btn-toggle-audio-source");
+
+  const trackTitles = Array.from(document.querySelectorAll(".js-track-title"));
+  const trackArtists = Array.from(document.querySelectorAll(".js-track-artist"));
+  const trackArtistAlbums = Array.from(document.querySelectorAll(".js-track-artist-album"));
+  const artCovers = Array.from(document.querySelectorAll(".js-art-cover"));
+  const artPrevs = Array.from(document.querySelectorAll(".js-art-prev"));
+  const artNexts = Array.from(document.querySelectorAll(".js-art-next"));
+  const timeCurs = Array.from(document.querySelectorAll(".js-time-cur"));
+  const timeTots = Array.from(document.querySelectorAll(".js-time-tot"));
+  const barFills = Array.from(document.querySelectorAll(".js-bar-fill"));
+  const playSvgs = Array.from(document.querySelectorAll(".js-play-svg"));
+  const likeBtns = Array.from(document.querySelectorAll(".js-like-btn"));
+  const lyricBtns = Array.from(document.querySelectorAll("#mf-lyrics .lrc-line, .js-compact-lyrics .sp-lrc"));
   const sliders = [
     document.getElementById("cp-seek"),
-    document.getElementById("map-seek"),
     document.getElementById("mf-seek"),
     document.getElementById("vinyl-seek"),
   ].filter(Boolean);
 
   function fmtTime(sec) {
     const s = Math.max(0, Math.floor(sec));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
   }
 
-  function renderPlayback() {
+  function renderTrackMeta() {
     const t = TRACKS[currentTrack];
     const prevIdx = (currentTrack - 1 + TRACKS.length) % TRACKS.length;
     const nextIdx = (currentTrack + 1) % TRACKS.length;
-    const curSec = (t.durationSec * progressPct) / 100;
 
-    document.querySelectorAll(".js-track-title").forEach((el) => (el.textContent = t.title));
-    document.querySelectorAll(".js-track-artist").forEach((el) => (el.textContent = t.artist));
-    document.querySelectorAll(".js-track-artist-album").forEach((el) => (el.textContent = t.artistAlbum));
+    trackTitles.forEach((el) => (el.textContent = t.title));
+    trackArtists.forEach((el) => (el.textContent = t.artist));
+    trackArtistAlbums.forEach((el) => (el.textContent = t.artistAlbum));
+    artCovers.forEach((el) => el.setAttribute("data-track", String(currentTrack)));
+    artPrevs.forEach((el) => el.setAttribute("data-track", String(prevIdx)));
+    artNexts.forEach((el) => el.setAttribute("data-track", String(nextIdx)));
+    timeTots.forEach((el) => (el.textContent = fmtTime(t.durationSec)));
 
-    document.querySelectorAll(".js-art-cover").forEach((el) => el.setAttribute("data-track", String(currentTrack)));
-    document.querySelectorAll(".js-art-prev").forEach((el) => el.setAttribute("data-track", String(prevIdx)));
-    document.querySelectorAll(".js-art-next").forEach((el) => el.setAttribute("data-track", String(nextIdx)));
-
-    document.querySelectorAll(".js-time-cur").forEach((el) => (el.textContent = fmtTime(curSec)));
-    document.querySelectorAll(".js-time-tot").forEach((el) => (el.textContent = fmtTime(t.durationSec)));
-    document.querySelectorAll(".js-bar-fill").forEach((el) => (el.style.width = `${progressPct}%`));
-    sliders.forEach((s) => (s.value = String(Math.round(progressPct))));
-
-    // 同步全屏与三栏歌词高亮
-    const activeLineIdx = Math.min(t.lyrics.length - 1, Math.floor((progressPct / 100) * t.lyrics.length));
-    document.querySelectorAll("#mf-lyrics .lrc-line, .js-compact-lyrics .sp-lrc").forEach((btn, idx) => {
-      const lineIndex = idx % t.lyrics.length;
-      if (t.lyrics[lineIndex]) btn.textContent = t.lyrics[lineIndex];
-      btn.classList.toggle("active", lineIndex === activeLineIdx);
+    lyricBtns.forEach((btn, idx) => {
+      const line = t.lyrics[idx % t.lyrics.length];
+      if (line) btn.textContent = line;
     });
-
-    // 播放 / 暂停与黑胶唱臂状态
-    huScreen?.classList.toggle("is-playing", playing);
-    const svgPath = playing
-      ? '<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>'
-      : '<path d="M8 5v14l11-7z"/>';
-    document.querySelectorAll(".js-play-svg").forEach((svg) => (svg.innerHTML = svgPath));
-
-    // 红心喜欢状态
-    const isLiked = likedSet.has(currentTrack);
-    document.querySelectorAll(".js-like-btn").forEach((btn) => btn.classList.toggle("liked", isLiked));
+    lastActiveLyricIdx = -1;
+    renderLikes();
+    renderProgress();
   }
 
-  function startProgressLoop() {
-    if (progressTimer) clearInterval(progressTimer);
-    if (!playing || reducedMotion) return;
-    progressTimer = setInterval(() => {
-      progressPct = progressPct >= 99 ? 0 : progressPct + 0.3;
-      renderPlayback();
-    }, 600);
+  function renderProgress() {
+    const t = TRACKS[currentTrack];
+    const curText = fmtTime((t.durationSec * progressPct) / 100);
+    const rounded = String(Math.round(progressPct));
+    const scaleX = (progressPct / 100).toFixed(4);
+
+    timeCurs.forEach((el) => (el.textContent = curText));
+    barFills.forEach((el) => (el.style.transform = `scaleX(${scaleX})`));
+    sliders.forEach((s) => (s.value = rounded));
+
+    const activeIdx = Math.min(t.lyrics.length - 1, Math.floor((progressPct / 100) * t.lyrics.length));
+    if (activeIdx !== lastActiveLyricIdx) {
+      lastActiveLyricIdx = activeIdx;
+      lyricBtns.forEach((btn, idx) => {
+        btn.classList.toggle("active", idx % t.lyrics.length === activeIdx);
+      });
+    }
   }
 
-  function setPlaying(nextPlaying) {
-    playing = nextPlaying;
-    if (playing) {
-      startProgressLoop();
-    } else if (progressTimer) {
+  function renderPlayState() {
+    huScreen?.classList.toggle("is-playing", playing && cockpitInView);
+    const svgPath = playing ? '<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>' : '<path d="M8 5v14l11-7z"/>';
+    playSvgs.forEach((svg) => (svg.innerHTML = svgPath));
+  }
+
+  function renderLikes() {
+    const liked = likedSet.has(currentTrack);
+    likeBtns.forEach((btn) => btn.classList.toggle("liked", liked));
+  }
+
+  function syncAudioSourcePills() {
+    if (!sourcePill || !sourceBtn) return;
+    if (carPlayAudioSource) {
+      sourcePill.textContent = "CarPlay 音乐";
+      sourcePill.className = "tiny-pill tiny-pill-source";
+      sourceBtn.textContent = "切回 QQ 音乐";
+      sourceBtn.hidden = false;
+    } else {
+      sourcePill.textContent = "AI00";
+      sourcePill.className = "tiny-pill tiny-pill-gold";
+      sourceBtn.textContent = "切回 CarPlay";
+      sourceBtn.hidden = false;
+    }
+  }
+
+  function syncTimerState() {
+    const shouldTick = playing && cockpitInView && !document.hidden && !reducedMotion;
+    if (shouldTick && !progressTimer) {
+      progressTimer = setInterval(() => {
+        progressPct = progressPct >= 99 ? 0 : progressPct + 0.4;
+        renderProgress();
+      }, 1000);
+    } else if (!shouldTick && progressTimer) {
       clearInterval(progressTimer);
       progressTimer = null;
     }
-    renderPlayback();
+    huScreen?.classList.toggle("is-playing", playing && cockpitInView && !document.hidden);
   }
 
-  /* ===== 6. 车机视图、昼夜外观、CarPlay 分屏与播放页皮肤切换 ===== */
-  function switchHeadUnitView(viewName) {
-    document.querySelectorAll(".hu-view[data-hu-view]").forEach((el) => {
-      el.classList.toggle("active", el.getAttribute("data-hu-view") === viewName);
-    });
-    const ctrl = segControllers.get("main-view");
-    if (ctrl) {
-      const target = ctrl.buttons.find((b) => b.getAttribute("data-view") === viewName);
-      if (target) ctrl.setActive(target);
+  function initCockpitVisibility() {
+    const target = document.getElementById("live-cockpit");
+    if (!target || typeof IntersectionObserver === "undefined") {
+      cockpitInView = true;
+      syncTimerState();
+      return;
     }
+    new IntersectionObserver(
+      (entries) => {
+        cockpitInView = entries[0]?.isIntersecting ?? false;
+        syncTimerState();
+      },
+      { threshold: 0.05 }
+    ).observe(target);
+
+    document.addEventListener("visibilitychange", syncTimerState);
+  }
+
+  /* ===== 7. 视图与交互绑定（共享三栏局部热切） ===== */
+  function switchHeadUnitView(viewName) {
+    const isFull = viewName === "music-full";
+    viewTri?.classList.toggle("active", !isFull);
+    viewFull?.classList.toggle("active", isFull);
+
+    if (!isFull) {
+      const isMap = viewName === "map-split";
+      paneCarplay?.classList.toggle("active", !isMap);
+      paneAmap?.classList.toggle("active", isMap);
+      railBtnMap?.classList.toggle("active", isMap);
+      railBtnCp?.classList.toggle("active", !isMap);
+      if (btnCpDashToggle) btnCpDashToggle.style.display = isMap ? "none" : "";
+      carPlayAudioSource = !isMap;
+      syncAudioSourcePills();
+    }
+
+    const ctrl = segControllers.get("main-view");
+    const target = ctrl?.buttons.find((b) => b.getAttribute("data-view") === viewName);
+    if (target) ctrl.setActive(target);
+
     const skinCtrl = segControllers.get("player-skin");
-    if (viewName === "music-full" && skinCtrl) {
+    if (isFull && skinCtrl) {
       requestAnimationFrame(() => {
         const active = skinCtrl.buttons.find((b) => b.classList.contains("active")) || skinCtrl.buttons[0];
         skinCtrl.moveIndicator(active, true);
@@ -286,12 +362,10 @@
   }
 
   function initViewBindings() {
-    const mainSeg = segControllers.get("main-view");
-    mainSeg?.buttons.forEach((btn) => {
+    segControllers.get("main-view")?.buttons.forEach((btn) => {
       btn.addEventListener("click", () => switchHeadUnitView(btn.getAttribute("data-view")));
     });
 
-    // 真实昼夜外观联动（深色 / 昼间纯白）
     const themeSeg = segControllers.get("hu-theme");
     themeSeg?.buttons.forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -306,97 +380,90 @@
 
     document.querySelectorAll("[data-scroll-to]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const target = document.querySelector(btn.getAttribute("data-scroll-to"));
-        target?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
-      });
-    });
-
-    // 左侧 1/3 融合音乐区「专辑 / 歌词」切换胶囊
-    document.querySelectorAll(".soda-pane").forEach((pane) => {
-      const capBtns = pane.querySelectorAll(".sp-cap-btn[data-soda-mode]");
-      capBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const mode = btn.getAttribute("data-soda-mode") || "album";
-          pane.setAttribute("data-mode", mode);
-          capBtns.forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelector(btn.getAttribute("data-scroll-to"))?.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "start",
         });
       });
     });
 
-    // CarPlay 音源 / 本地 QQ 音乐微标切换演示
-    const sourceBtn = document.getElementById("btn-toggle-audio-source");
-    const sourcePill = document.getElementById("cp-source-pill");
-    sourceBtn?.addEventListener("click", () => {
-      carPlayAudioSource = !carPlayAudioSource;
-      if (sourcePill) sourcePill.textContent = carPlayAudioSource ? "CarPlay 音乐" : "AI00";
-      sourceBtn.textContent = carPlayAudioSource ? "切回 QQ 音乐" : "切回 CarPlay";
+    const sodaPane = document.getElementById("soda-pane");
+    const capBtns = sodaPane ? Array.from(sodaPane.querySelectorAll(".sp-cap-btn[data-soda-mode]")) : [];
+    capBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sodaPane.setAttribute("data-mode", btn.getAttribute("data-soda-mode") || "album");
+        capBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      });
     });
 
-    // Apple CarPlay 左侧 Dock 与主屏键：Dashboard 分屏 ↔ 全屏导航切换
+    sourceBtn?.addEventListener("click", () => {
+      carPlayAudioSource = !carPlayAudioSource;
+      syncAudioSourcePills();
+    });
+
     const toggleCarPlayLayout = (forceMode) => {
       if (!iosCarPlay) return;
-      const cur = iosCarPlay.getAttribute("data-cp-layout") || "dash";
-      const next = forceMode || (cur === "dash" ? "fullmap" : "dash");
+      const next = forceMode || (iosCarPlay.getAttribute("data-cp-layout") === "dash" ? "fullmap" : "dash");
       iosCarPlay.setAttribute("data-cp-layout", next);
     };
     document.getElementById("ios-cp-homebtn")?.addEventListener("click", () => toggleCarPlayLayout());
-    document.getElementById("btn-cp-dash-toggle")?.addEventListener("click", () => toggleCarPlayLayout());
+    btnCpDashToggle?.addEventListener("click", () => toggleCarPlayLayout());
     document.querySelectorAll("[data-cp-mode]").forEach((btn) => {
       btn.addEventListener("click", () => toggleCarPlayLayout(btn.getAttribute("data-cp-mode")));
     });
 
-    // 全屏音乐页 3 套真实皮肤切换
     const skinSeg = segControllers.get("player-skin");
     const fullShell = document.getElementById("music-full-shell");
     skinSeg?.buttons.forEach((btn) => {
       btn.addEventListener("click", () => {
         skinSeg.setActive(btn);
-        if (fullShell) fullShell.setAttribute("data-skin", btn.getAttribute("data-skin") || "soda");
+        fullShell?.setAttribute("data-skin", btn.getAttribute("data-skin") || "soda");
       });
     });
 
-    // 播放 / 切歌 / 喜欢 / 拖动进度 / 点击歌词跳转
     document.querySelectorAll('[data-action="toggle-play"]').forEach((b) =>
-      b.addEventListener("click", () => setPlaying(!playing))
+      b.addEventListener("click", () => {
+        playing = !playing;
+        renderPlayState();
+        syncTimerState();
+      })
     );
     document.querySelectorAll('[data-action="prev"]').forEach((b) =>
       b.addEventListener("click", () => {
         currentTrack = (currentTrack - 1 + TRACKS.length) % TRACKS.length;
         progressPct = 15;
-        renderPlayback();
+        renderTrackMeta();
       })
     );
     document.querySelectorAll('[data-action="next"]').forEach((b) =>
       b.addEventListener("click", () => {
         currentTrack = (currentTrack + 1) % TRACKS.length;
         progressPct = 15;
-        renderPlayback();
+        renderTrackMeta();
       })
     );
-    document.querySelectorAll(".js-like-btn").forEach((b) =>
+    likeBtns.forEach((b) =>
       b.addEventListener("click", () => {
         if (likedSet.has(currentTrack)) likedSet.delete(currentTrack);
         else likedSet.add(currentTrack);
-        renderPlayback();
+        renderLikes();
       })
     );
-
     sliders.forEach((slider) => {
       slider.addEventListener("input", () => {
         progressPct = Number(slider.value) || 0;
-        renderPlayback();
+        renderProgress();
       });
     });
-
-    document.querySelectorAll("#mf-lyrics .lrc-line, .js-compact-lyrics .sp-lrc").forEach((btn) => {
+    lyricBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         progressPct = Number(btn.getAttribute("data-pct")) || 0;
-        renderPlayback();
+        renderProgress();
       });
     });
   }
 
-  /* ===== 7. CarPlay 音乐增强模式切换（EQ 曲线 + 声场俯视图 + 实车微标同步） ===== */
+  /* ===== 8. CarPlay 音乐增强模式切换 ===== */
   const ENHANCE_PRESETS = {
     raw: {
       line: "M0 55 C60 55 120 55 180 55 C240 55 300 55 360 55",
@@ -451,94 +518,101 @@
     });
   }
 
-  /* ===== 9. 实时读取 /api/latest.json ===== */
+  /* ===== 9. 零瀑布版本水合（优先直读边缘 SSR 内联数据，仅本地兜底 fetch） ===== */
   function formatBytes(bytes) {
     const n = Number(bytes) || 0;
     if (n <= 0) return "";
-    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1048576) return `${(n / 1048576).toFixed(2)} MB`;
     if (n >= 1024) return `${Math.round(n / 1024)} KB`;
     return `${n} B`;
   }
 
-  async function loadLatestRelease() {
+  function bindCopySha(sha) {
+    const copyBtn = document.getElementById("btn-copy-sha");
+    const copyText = document.getElementById("btn-copy-sha-text");
+    if (!sha || !copyBtn || copyBtn.dataset.bound) return;
+    copyBtn.dataset.bound = "1";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(sha);
+        morphButtonText(copyBtn, copyText, "✓ 已复制");
+        setTimeout(() => morphButtonText(copyBtn, copyText, "复制"), 1800);
+      } catch {
+        morphButtonText(copyBtn, copyText, "复制失败");
+      }
+    });
+  }
+
+  function applyReleaseData(data) {
+    if (!data || !data.versionName) return;
+    const ver = `v${String(data.versionName).replace(/^v/i, "")}`;
+    const sizeText = formatBytes(data.size || data.sizeBytes || 0);
+    const pubDate = data.publishedAt || "";
+    const dlUrl = data.downloadUrl || "";
+
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val) el.textContent = val;
+    };
+    setText("nav-version", ver);
+    setText("meta-ver", `最新版本 ${ver}`);
+    if (sizeText) setText("meta-size", `全量 ${sizeText}`);
+    if (pubDate) setText("meta-date", `发布于 ${pubDate}`);
+    setText("hero-download-label", sizeText ? `下载 ${ver} (${sizeText})` : `下载 ${ver}`);
+    setText("rel-download-text", sizeText ? `下载 ${ver} APK (${sizeText})` : `下载 ${ver} APK`);
+    setText("rel-version", `${ver} · code ${data.versionCode || ""}`.trim());
+    if (pubDate) setText("rel-date", pubDate);
+    setText("rel-title", `七天 ${ver} 正式版`);
+    setText("rel-changelog", (data.changelog || "").trim() || "常规优化与稳定性修复。");
+
+    if (dlUrl) {
+      ["hero-download", "nav-download", "rel-download-btn"].forEach((id) => {
+        document.getElementById(id)?.setAttribute("href", dlUrl);
+      });
+    }
+    const sha = String(data.sha256 || "").trim();
+    const shaRow = document.getElementById("rel-sha-row");
+    if (sha && shaRow) {
+      setText("rel-sha", sha);
+      shaRow.hidden = false;
+      bindCopySha(sha);
+    }
+  }
+
+  async function hydrateRelease() {
+    const ssrNode = document.getElementById("__RELEASE__");
+    if (ssrNode && ssrNode.textContent) {
+      try {
+        const ssrData = JSON.parse(ssrNode.textContent);
+        bindCopySha(String(ssrData.sha256 || "").trim());
+        return;
+      } catch {
+        /* 兜底客户端拉取 */
+      }
+    }
     try {
       const resp = await fetch("/api/latest.json", { cache: "no-store" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      if (!data || !data.versionName) throw new Error("empty manifest");
-
-      const ver = `v${String(data.versionName).replace(/^v/i, "")}`;
-      const sizeBytes = Number(data.size || data.sizeBytes || 0);
-      const sizeText = formatBytes(sizeBytes);
-      const pubDate = data.publishedAt || "";
-      const dlUrl = data.downloadUrl || "";
-
-      const navVer = document.getElementById("nav-version");
-      if (navVer) navVer.textContent = ver;
-      const metaVer = document.getElementById("meta-ver");
-      if (metaVer) metaVer.textContent = `最新版本 ${ver}`;
-      const metaSize = document.getElementById("meta-size");
-      if (metaSize && sizeText) metaSize.textContent = `全量 ${sizeText}`;
-      const metaDate = document.getElementById("meta-date");
-      if (metaDate && pubDate) metaDate.textContent = `发布于 ${pubDate}`;
-
-      const heroDl = document.getElementById("hero-download");
-      const heroDlLabel = document.getElementById("hero-download-label");
-      const navDl = document.getElementById("nav-download");
-      const relDl = document.getElementById("rel-download-btn");
-      const relDlText = document.getElementById("rel-download-text");
-
-      if (dlUrl) {
-        if (heroDl) heroDl.setAttribute("href", dlUrl);
-        if (navDl) navDl.setAttribute("href", dlUrl);
-        if (relDl) relDl.setAttribute("href", dlUrl);
-      }
-      if (heroDlLabel) heroDlLabel.textContent = sizeText ? `下载 ${ver} (${sizeText})` : `下载 ${ver}`;
-      if (relDlText) relDlText.textContent = sizeText ? `下载 ${ver} APK (${sizeText})` : `下载 ${ver} APK`;
-
-      const relVer = document.getElementById("rel-version");
-      if (relVer) relVer.textContent = `${ver} · code ${data.versionCode || ""}`.trim();
-      const relDate = document.getElementById("rel-date");
-      if (relDate && pubDate) relDate.textContent = pubDate;
-      const relTitle = document.getElementById("rel-title");
-      if (relTitle) relTitle.textContent = `七天 ${ver} 正式版`;
-
-      const changelogEl = document.getElementById("rel-changelog");
-      if (changelogEl) changelogEl.textContent = (data.changelog || "").trim() || "常规优化与稳定性修复。";
-
-      const sha = String(data.sha256 || "").trim();
-      const shaRow = document.getElementById("rel-sha-row");
-      const shaEl = document.getElementById("rel-sha");
-      if (sha && shaRow && shaEl) {
-        shaEl.textContent = sha;
-        shaRow.hidden = false;
-        const copyBtn = document.getElementById("btn-copy-sha");
-        const copyText = document.getElementById("btn-copy-sha-text");
-        copyBtn?.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(sha);
-            morphButtonText(copyBtn, copyText, "✓ 已复制");
-            setTimeout(() => morphButtonText(copyBtn, copyText, "复制"), 1800);
-          } catch {
-            morphButtonText(copyBtn, copyText, "复制失败");
-          }
-        });
-      }
+      if (!resp.ok) throw new Error(String(resp.status));
+      applyReleaseData(await resp.json());
     } catch {
       const relVer = document.getElementById("rel-version");
-      if (relVer) relVer.textContent = "开源构建版";
+      if (relVer && relVer.textContent.includes("读取")) relVer.textContent = "开源构建版";
       const changelogEl = document.getElementById("rel-changelog");
-      if (changelogEl) changelogEl.textContent = "请前往 GitHub 仓库查看最新版本与发布说明。";
+      if (changelogEl && changelogEl.textContent.includes("读取")) {
+        changelogEl.textContent = "请前往 GitHub 仓库查看最新版本与发布说明。";
+      }
     }
   }
 
   /* ===== 启动 ===== */
-  attachArcButtons();
+  initScrollLine();
+  initSpotlights();
   initSegmentedControls();
   initReveals();
   initViewBindings();
   initEnhanceControls();
-  renderPlayback();
-  startProgressLoop();
-  loadLatestRelease();
+  renderTrackMeta();
+  renderPlayState();
+  initCockpitVisibility();
+  hydrateRelease();
 })();

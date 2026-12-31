@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 一键上传 website/public/ 静态官网文件至 R2（复用 ~/.config/qitian/updates.env，零明文凭据入库）
+# 构建压缩单包官网（website/dist/）并一键上传至 R2（复用 ~/.config/qitian/updates.env，零明文凭据入库）
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${QITIAN_UPDATE_ENV_FILE:-$HOME/.config/qitian/updates.env}"
 
@@ -20,10 +20,13 @@ if [[ -z "$UPLOAD_BASE_URL" || -z "$UPLOAD_TOKEN" ]]; then
   exit 1
 fi
 
+echo "==> Building minified single-packet website into website/dist/ ..."
+node "$ROOT_DIR/website/build_dist.mjs"
+
 upload_asset() {
   local filename="$1"
   local ctype="$2"
-  local src="$ROOT_DIR/website/public/$filename"
+  local src="$ROOT_DIR/website/dist/$filename"
   local key="${PROJECT_PREFIX}/site-${filename}"
   echo "==> Uploading ${key} ..."
   curl --fail-with-body -sS -X PUT \
@@ -37,7 +40,8 @@ upload_asset() {
 upload_asset "index.html" "text/html; charset=utf-8"
 upload_asset "styles.css" "text/css; charset=utf-8"
 upload_asset "app.js" "application/javascript; charset=utf-8"
-upload_asset "favicon.svg" "image/svg+xml"
+upload_asset "icon.webp" "image/webp"
 upload_asset "icon.png" "image/png"
+upload_asset "favicon.svg" "image/svg+xml"
 
-echo "==> Website static assets uploaded successfully."
+echo "==> Website optimized assets uploaded successfully."
