@@ -1,0 +1,17 @@
+.gradle/
+.idea/
+.kotlin/
+.DS_Store
+local.properties
+keystore.properties
+*.jks
+*.keystore
+app/build/
+app/.cxx/
+.cxx/
+build/
+captures/
+*.iml
+tools/qqapkdiff
+sr_records/
+cloudflare/**/wrangler.jsonc
