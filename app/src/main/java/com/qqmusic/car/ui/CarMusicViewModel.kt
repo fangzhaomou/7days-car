@@ -53,6 +53,7 @@ import com.qqmusic.car.spatial.SpatialConfig
 import com.qqmusic.car.spatial.SpatialDeviceProbe
 import com.qqmusic.car.spatial.SpatialLayout
 import com.qqmusic.car.spatial.SpatialSpeaker
+import com.qqmusic.car.spatial.TrackVolumeBalanceState
 import com.qqmusic.car.spatial.VehicleProfileRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -331,7 +332,8 @@ class CarMusicViewModel(application: Application) : AndroidViewModel(application
     val isEqBypassAudition: StateFlow<Boolean> = playbackEngine.eqBypassAuditionState
     val activeEqSampleRateHz: StateFlow<Int> = playbackEngine.activeEqSampleRateHz
     val activeSongGenre: StateFlow<SongGenreInfo?> = playbackEngine.activeSongGenre
-    /** 统一 EQ 微标流：CarPlay 音源时屏蔽上一首 QQ 音乐旧曲风并精准反映 `applyToCarPlayMedia` 生效态。 */
+    val activeVolumeBalance: StateFlow<TrackVolumeBalanceState> = playbackEngine.activeVolumeBalance
+    /** 统一 EQ 微标流：CarPlay 音源时屏蔽上一首 QQ 音乐旧曲风与曲目均衡并精准反映 `applyToCarPlayMedia` 生效态。 */
     val eqLiveBadgeState: StateFlow<EqLiveBadgeState> = combine(
         playbackEngine.eqLiveBadgeState,
         EmbeddedCarPlayManager.nowPlaying,
@@ -349,7 +351,7 @@ class CarMusicViewModel(application: Application) : AndroidViewModel(application
                 isBypassAudition = false,
             )
         } else {
-            eqCfg.buildLiveBadge(genre = null, isBypassAudition = bypass)
+            eqCfg.copy(volumeBalanceEnabled = false).buildLiveBadge(genre = null, isBypassAudition = bypass)
         }
     }.stateIn(
         scope = viewModelScope,
@@ -2903,8 +2905,8 @@ class CarMusicViewModel(application: Application) : AndroidViewModel(application
         val cur = sessionStore.currentEqConfig
         val updated = transform(cur)
         if (updated == cur && !immediate) return
-        // 当主 EQ 与独立等响度均被关闭时，自动结束原声对比态避免按钮进入不可切回状态（解决 P1-18）
-        if (!updated.enabled && !updated.loudnessEnabled && playbackEngine.eqBypassAuditionState.value) {
+        // 当主 EQ、独立等响度与曲目音量均衡均被关闭时，自动结束原声对比态避免按钮进入不可切回状态（解决 P1-18）
+        if (!updated.enabled && !updated.loudnessEnabled && !updated.volumeBalanceEnabled && playbackEngine.eqBypassAuditionState.value) {
             playbackEngine.setEqBypassAudition(false)
         }
         // 单一落盘+通知入口：playbackEngine 已直接收集 eqConfigState，消除重复下发（解决 P2-13）

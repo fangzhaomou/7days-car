@@ -70,6 +70,7 @@ data class AudioStats(
     val cryptoMode: String = "-",
     val routedBus: String = "-",
     val spatialMediaActive: Boolean = false,
+    val micStatus: String = "待命",
 )
 
 /**
@@ -125,9 +126,12 @@ class CarPlayAudioStreamManager(
     @Volatile
     private var spatialMediaActive: Boolean = false
 
+    @Volatile
+    private var lastMicStatus: String = "待命"
+
     /**
-     * 运行时探测本机是否具备 `audio/opus` 编码器（Android 10+ 必有 Opus 解码器，但部分车机 ROM 可能缺少 Opus 编码器）。
-     * 若无编码器，`/info` 将双向流（通话/Siri/default）上行自动回落 PCM，同时保留下行及导航 `type=101` 的 OPUS 48k 能力。
+     * 运行时探测本机是否具备可用 `audio/opus` 编码器（不仅校验 MediaCodec 清单，还会实际编码静音帧自检）：
+     * 若无可用编码器，`/info` 将双向流（通话/Siri/default）上行自动回落 PCM，同时保留下行及导航 `type=101` 的 OPUS 48k 能力。
      */
     val isOpusEncoderSupported: Boolean by lazy {
         probeOpusCodecSupport()
@@ -143,14 +147,43 @@ class CarPlayAudioStreamManager(
                     if (info.isEncoder) encoders.add(info.name) else decoders.add(info.name)
                 }
             }
+            val runtimeOk = if (encoders.isNotEmpty()) {
+                verifyOpusEncoderRuntime(16_000) && verifyOpusEncoderRuntime(24_000)
+            } else {
+                false
+            }
             log(
                 "[Audio] OPUS 编解码探测: decoders=${decoders.ifEmpty { listOf("none") }.joinToString(",")}, " +
-                    "encoders=${encoders.ifEmpty { listOf("none") }.joinToString(",")}",
+                    "encoders=${encoders.ifEmpty { listOf("none") }.joinToString(",")}, selfTest=$runtimeOk",
             )
-            encoders.isNotEmpty()
+            runtimeOk
         } catch (t: Throwable) {
             log("[Audio] OPUS 编解码探测异常，上行回落 PCM: ${t.message}")
             false
+        }
+    }
+
+    private fun verifyOpusEncoderRuntime(sampleRate: Int): Boolean {
+        val enc = OpusAudioEncoder(sampleRate, 1) {}
+        if (!enc.isReady) {
+            enc.release()
+            return false
+        }
+        return try {
+            val silenceFrame = ByteArray((sampleRate / 50) * 2)
+            var produced = false
+            for (attempt in 0 until 4) {
+                val out = enc.encode(silenceFrame)
+                if (out.isNotEmpty() && !isOpusHeadMagic(out)) {
+                    produced = true
+                    break
+                }
+            }
+            produced
+        } catch (_: Throwable) {
+            false
+        } finally {
+            enc.release()
         }
     }
 
@@ -180,8 +213,15 @@ class CarPlayAudioStreamManager(
             null
         }
 
-        val cls = classifyStream(req.streamType, req.audioType, spec, cfg)
+        val cls = classifyStream(
+            streamType = req.streamType,
+            audioType = req.audioType,
+            spec = spec,
+            cfg = cfg,
+            peerDataPort = req.peerDataPort,
+        )
         val isNavOrAlert = cls.isNavOrAlert
+        val isVoiceAudio = cls.isVoiceAudio
         val isVoiceBiDir = cls.isVoiceBiDir
         val isCarPlayMedia = cls.isCarPlayMedia
         val suppressPlayback = cls.suppressPlayback
@@ -199,6 +239,7 @@ class CarPlayAudioStreamManager(
             initialSuppressPlayback = suppressPlayback,
             initialIsCarPlayMedia = isCarPlayMedia,
             initialIsNavOrAlert = isNavOrAlert,
+            initialIsVoiceAudio = isVoiceAudio,
             isVoiceBiDir = isVoiceBiDir,
             initialTrackSampleRate = cls.initialTrackSampleRate,
             dataSocket = dataSocket,
@@ -209,15 +250,17 @@ class CarPlayAudioStreamManager(
         active.start()
 
         val tag = when {
+            req.audioType.equals("telephony", ignoreCase = true) -> "通话(Telephony)"
+            req.audioType.equals("speechRecognition", ignoreCase = true) -> "Siri语音"
+            isVoiceBiDir -> "双向语音通话(${req.audioType.ifBlank { "default" }})"
             req.streamType == 101 -> "导航播报(AltAudio头枕)"
             req.audioType.equals("alert", ignoreCase = true) -> "导航/提示音(Alert头枕)"
             isNavOrAlert -> "导航/系统语音(${req.audioType.ifBlank { "default" }}头枕)"
-            req.audioType.equals("telephony", ignoreCase = true) -> "通话(Telephony)"
-            req.audioType.equals("speechRecognition", ignoreCase = true) -> "Siri语音"
             else -> "媒体(${req.audioType})"
         }
         val modeHint = when {
             suppressPlayback -> "静默保活·不打断车机音乐"
+            isVoiceBiDir -> "双向通话·开启车机麦克风上行(peerPort=${req.peerDataPort})"
             isCarPlayMedia && cfg.routeCarPlayMediaToSaf712 -> "待命·首帧自动接入 SAF 7.1.2 全景声"
             isCarPlayMedia -> "待命·首帧自动立体声播放"
             else -> "实时解码播放"
@@ -241,6 +284,16 @@ class CarPlayAudioStreamManager(
 
     fun flushAll() {
         streams.values.forEach { it.flush() }
+    }
+
+    /**
+     * 响应 iPhone `POST /command` 的 `unduckAudio`：
+     * 同步复位所有活跃导航流的本地 `focusActive` 状态，并触发 600ms 延迟释放导航焦点，
+     * 杜绝“路由层已释放焦点但流内 `focusActive` 仍为 true 导致下句导航漏申请焦点”的状态错位。
+     */
+    fun onPeerUnduckAudio() {
+        streams.values.forEach { it.onPeerUnduckAudio() }
+        router.onNaviStreamIdle(immediate = false)
     }
 
     /**
@@ -301,7 +354,9 @@ class CarPlayAudioStreamManager(
         log("[Audio] 已回收音频流 type=$streamType (${current.req.audioType})")
         spatialMediaActive = streams.values.any { it.isUsingSpatialSink }
         if (streams.isEmpty()) {
-            router.releaseAllFocus()
+            // 单句导航刚结束时保留 600ms 导航延迟释放窗口（保证连续两句无缝衔接且不丢 CAN_DUCK 抑制），立即清理媒体与语音焦点
+            router.onMediaStreamIdle()
+            router.onVoiceStreamIdle()
             lastActiveLabel = "待命"
         }
         publishStats()
@@ -326,7 +381,9 @@ class CarPlayAudioStreamManager(
         if (!stoppedAny) return
         spatialMediaActive = streams.values.any { it.isUsingSpatialSink }
         if (streams.isEmpty()) {
-            router.releaseAllFocus()
+            // 单句导航刚结束时保留 600ms 导航延迟释放窗口（保证连续两句无缝衔接且不丢 CAN_DUCK 抑制），立即清理媒体与语音焦点
+            router.onMediaStreamIdle()
+            router.onVoiceStreamIdle()
             lastActiveLabel = "待命"
         }
         publishStats()
@@ -339,6 +396,7 @@ class CarPlayAudioStreamManager(
         }
         headrestTrackPool.clearAndRelease()
         spatialMediaActive = false
+        lastMicStatus = "待命"
         router.releaseAllFocus()
         lastActiveLabel = "待命"
         publishStats()
@@ -412,7 +470,7 @@ class CarPlayAudioStreamManager(
                 onResult?.invoke(errMsg)
             } finally {
                 releaseTrackSafely(track, flushFirst = false)
-                router.onStreamIdle()
+                router.onNaviStreamIdle(immediate = true)
                 if (streams.isEmpty()) lastActiveLabel = "待命"
                 publishStats()
             }
@@ -429,6 +487,7 @@ class CarPlayAudioStreamManager(
                 cryptoMode = lastCryptoMode,
                 routedBus = lastRoutedBus,
                 spatialMediaActive = spatialMediaActive,
+                micStatus = lastMicStatus,
             ),
         )
     }
@@ -440,6 +499,7 @@ class CarPlayAudioStreamManager(
         initialSuppressPlayback: Boolean,
         initialIsCarPlayMedia: Boolean,
         initialIsNavOrAlert: Boolean,
+        initialIsVoiceAudio: Boolean,
         val isVoiceBiDir: Boolean,
         val initialTrackSampleRate: Int,
         val dataSocket: DatagramSocket,
@@ -450,7 +510,14 @@ class CarPlayAudioStreamManager(
         private var suppressPlayback: Boolean = initialSuppressPlayback
         private var isCarPlayMedia: Boolean = initialIsCarPlayMedia
         private var isNavOrAlert: Boolean = initialIsNavOrAlert
+        private var isVoiceAudio: Boolean = initialIsVoiceAudio
         private var safFallbackTriggered: Boolean = false
+
+        private val routeAsVoiceCall: Boolean
+            get() = isVoiceBiDir && !req.audioType.equals("speechRecognition", ignoreCase = true)
+
+        @Volatile
+        private var learnedPeerDataPort: Int = req.peerDataPort
 
         @Volatile
         private var pendingLiveConfig: AudioRoutingConfig? = null
@@ -489,6 +556,12 @@ class CarPlayAudioStreamManager(
 
         val isUsingSpatialSink: Boolean
             get() = spatialSink != null
+
+        fun onPeerUnduckAudio() {
+            if (isNavOrAlert) {
+                focusActive = false
+            }
+        }
 
         fun requestConfigRefresh(newConfig: AudioRoutingConfig) {
             yieldCooldownUntilMs = 0L
@@ -535,7 +608,16 @@ class CarPlayAudioStreamManager(
                 ctrlThread = Thread({ controlLoop(cs) }, "carplay-audio-ctrl-${req.streamType}").apply { start() }
             }
 
-            if (isVoiceBiDir && req.peerDataPort > 0) {
+            if (isVoiceBiDir) {
+                // 双向通话/微信语音/Siri 建立时立即申请语音焦点，保证系统提前释放音乐总线并接通车机麦克风硬件
+                router.onStreamActive(
+                    streamType = req.streamType,
+                    audioType = req.audioType,
+                    config = config,
+                    routeAsNaviHeadrest = false,
+                    routeAsVoiceCall = routeAsVoiceCall,
+                )
+                focusActive = true
                 micThread = Thread({ micUplinkLoop() }, "carplay-audio-mic-${req.streamType}").apply { start() }
             }
         }
@@ -616,6 +698,7 @@ class CarPlayAudioStreamManager(
                 audioType = req.audioType,
                 config = config,
                 routeAsNaviHeadrest = isNavOrAlert,
+                routeAsVoiceCall = routeAsVoiceCall,
             )
             return HeadrestTrackKey(
                 sampleRate = sampleRate,
@@ -655,6 +738,7 @@ class CarPlayAudioStreamManager(
                 channels = trackChannels,
                 config = config,
                 routeAsNaviHeadrest = isNavOrAlert,
+                routeAsVoiceCall = routeAsVoiceCall,
             )
             track = created
             trackReusedFromPool = false
@@ -687,6 +771,7 @@ class CarPlayAudioStreamManager(
                 audioType = req.audioType,
                 config = config,
                 routeAsNaviHeadrest = isNavOrAlert,
+                routeAsVoiceCall = routeAsVoiceCall,
             )
             if (actual != null) {
                 streamRouteDesc = actual
@@ -738,7 +823,11 @@ class CarPlayAudioStreamManager(
             if (focusActive) {
                 focusActive = false
                 if (abandonRouterFocus) {
-                    if (wasMedia) router.onMediaStreamIdle() else router.onStreamIdle()
+                    when {
+                        wasMedia -> router.onMediaStreamIdle()
+                        isVoiceAudio -> router.onVoiceStreamIdle()
+                        else -> router.onNaviStreamIdle(immediate = true)
+                    }
                 }
             }
             if (wasMedia) {
@@ -754,11 +843,18 @@ class CarPlayAudioStreamManager(
             val prevUseSaf = config.routeCarPlayMediaToSaf712
             val prevIsMedia = isCarPlayMedia
             val prevNaviRoute = config.naviRoute
-            val nextCls = classifyStream(req.streamType, req.audioType, spec, nextCfg)
+            val nextCls = classifyStream(
+                streamType = req.streamType,
+                audioType = req.audioType,
+                spec = spec,
+                cfg = nextCfg,
+                peerDataPort = req.peerDataPort,
+            )
 
             config = nextCfg
             isCarPlayMedia = nextCls.isCarPlayMedia
             isNavOrAlert = nextCls.isNavOrAlert
+            isVoiceAudio = nextCls.isVoiceAudio
             suppressPlayback = nextCls.suppressPlayback
             if (prevNaviRoute != nextCfg.naviRoute) {
                 headrestTrackPool.invalidateIfRouteMismatch(nextCfg.naviRoute)
@@ -854,6 +950,7 @@ class CarPlayAudioStreamManager(
                 channels = desiredTrackChannels,
                 config = config,
                 routeAsNaviHeadrest = isNavOrAlert,
+                routeAsVoiceCall = routeAsVoiceCall,
             )
             track = created
             trackSampleRate = newDecodedSampleRate
@@ -933,7 +1030,11 @@ class CarPlayAudioStreamManager(
             }
             if (focusActive) {
                 focusActive = false
-                if (isCarPlayMedia) router.onMediaStreamIdle() else router.onStreamIdle()
+                when {
+                    isCarPlayMedia -> router.onMediaStreamIdle()
+                    isVoiceAudio -> router.onVoiceStreamIdle()
+                    else -> router.onNaviStreamIdle(immediate = !preserveReusableHeadrestTrack)
+                }
             }
         }
 
@@ -970,6 +1071,10 @@ class CarPlayAudioStreamManager(
 
                     pkt.length = buf.size
                     dataSocket.receive(pkt)
+                    if (isVoiceBiDir && learnedPeerDataPort <= 0 && pkt.port > 0) {
+                        learnedPeerDataPort = pkt.port
+                        log("[AudioMic] 从下行首包动态学习对端 UDP 端口: ${pkt.port}")
+                    }
 
                     if (pendingFocusLossRelease) {
                         pendingFocusLossRelease = false
@@ -1042,7 +1147,7 @@ class CarPlayAudioStreamManager(
 
                         val pcm16 = when (spec.codec) {
                             CarPlayAudioCodec.PCM_16_LE -> {
-                                if (req.streamType == 102) {
+                                if (CarPlayAudioFormats.shouldSwapWirePcm16Endian(spec.codec)) {
                                     val (swapped, swappedLen) = CarPlayAudioFormats.swapPcm16Endian(
                                         srcBytes = dec.payload,
                                         lengthBytes = dec.payload.size,
@@ -1116,7 +1221,12 @@ class CarPlayAudioStreamManager(
                         }
 
                         var t = track ?: continue
-                        if (!focusActive) {
+                        val holdingFocus = when {
+                            isCarPlayMedia -> focusActive
+                            isVoiceAudio -> focusActive && router.isVoiceFocusHeld()
+                            else -> focusActive && router.isNaviFocusHeld()
+                        }
+                        if (!holdingFocus) {
                             if (isCarPlayMedia) {
                                 runCatching { onCarPlayMediaTakeover() }
                             }
@@ -1125,6 +1235,7 @@ class CarPlayAudioStreamManager(
                                 audioType = req.audioType,
                                 config = config,
                                 routeAsNaviHeadrest = isNavOrAlert,
+                                routeAsVoiceCall = routeAsVoiceCall,
                                 onMediaFocusLost = { handleExternalMediaFocusLost() },
                             )
                             focusActive = true
@@ -1233,7 +1344,7 @@ class CarPlayAudioStreamManager(
                                 lastActiveLabel = "CarPlay 媒体待命"
                                 publishStats()
                             }
-                        } else if (focusActive) {
+                        } else if (focusActive && !isVoiceBiDir) {
                             focusActive = false
                             dedupWindow.reset()
                             if (trackPlaying) {
@@ -1241,7 +1352,7 @@ class CarPlayAudioStreamManager(
                                 runCatching { track?.flush() }
                                 trackPlaying = false
                             }
-                            router.onStreamIdle()
+                            router.onNaviStreamIdle(immediate = true)
                         }
                     }
                 } catch (t: Throwable) {
@@ -1273,16 +1384,78 @@ class CarPlayAudioStreamManager(
         }
 
         @SuppressLint("MissingPermission")
+        private fun openAudioRecorderWithFallback(
+            targetSampleRate: Int,
+            channelInMask: Int,
+            bytesPerFrame: Int,
+            targetSpf: Int,
+        ): Triple<AudioRecord, Int, Int>? {
+            val sources = intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.DEFAULT,
+            )
+            val candidateRates = if (targetSampleRate == 48_000) {
+                intArrayOf(48_000)
+            } else {
+                intArrayOf(targetSampleRate, 48_000)
+            }
+            for (rate in candidateRates) {
+                val captureSpf = if (rate == targetSampleRate) {
+                    targetSpf
+                } else {
+                    ((targetSpf.toLong() * rate.toLong() + targetSampleRate / 2L) / targetSampleRate.toLong())
+                        .toInt()
+                        .coerceAtLeast(160)
+                }
+                val pktBytes = captureSpf * bytesPerFrame
+                val minBuf = AudioRecord.getMinBufferSize(rate, channelInMask, AudioFormat.ENCODING_PCM_16BIT)
+                if (minBuf <= 0) {
+                    log("[AudioMic] 采样率 ${rate}Hz 不受硬件输入支持 (minBuf=$minBuf)，尝试回退")
+                    continue
+                }
+                val bufSize = minBuf.coerceAtLeast(pktBytes * 4)
+                for (src in sources) {
+                    var candidate: AudioRecord? = null
+                    try {
+                        candidate = AudioRecord(
+                            src,
+                            rate,
+                            channelInMask,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            bufSize,
+                        )
+                        if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                            return Triple(candidate, rate, src)
+                        }
+                        candidate.release()
+                    } catch (t: Throwable) {
+                        runCatching { candidate?.release() }
+                        log("[AudioMic] AudioRecord 建轨异常 (src=$src, rate=${rate}Hz): ${t.message}")
+                    }
+                }
+            }
+            return null
+        }
+
+        @SuppressLint("MissingPermission")
         private fun micUplinkLoop() {
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                log("[AudioMic] ⚠️ 缺少 RECORD_AUDIO 权限，跳过通话/Siri 麦克风上行")
+                lastMicStatus = "未授麦克风权限"
+                publishStats()
+                log("[AudioMic] ⚠️ 缺少 RECORD_AUDIO 权限，无法开启通话/微信语音/Siri 麦克风上行！请在「设置 -> 无线 CarPlay」授予麦克风权限")
                 return
             }
             val sr = spec.sampleRate.coerceIn(8000, 48000)
             val chIn = spec.channelInMask
-            val spf = req.samplesPerFrame.takeIf { it in 80..2048 } ?: (sr / 50)
-            val pktBytes = spf * spec.bytesPerFramePcm16
-            val minBuf = AudioRecord.getMinBufferSize(sr, chIn, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(pktBytes * 4)
+            // OPUS 无线语音上行必须严格按 20ms 整帧（sr / 50）采集与步进 RTP 时间戳
+            val spf = if (spec.codec == CarPlayAudioCodec.OPUS) {
+                sr / 50
+            } else {
+                req.samplesPerFrame.takeIf { it in 80..2048 } ?: (sr / 50)
+            }
+            val targetPktBytes = spf * spec.bytesPerFramePcm16
 
             var recorder: AudioRecord? = null
             var opusEncoder: OpusAudioEncoder? = null
@@ -1290,63 +1463,138 @@ class CarPlayAudioStreamManager(
                 if (spec.codec == CarPlayAudioCodec.OPUS) {
                     val enc = OpusAudioEncoder(sr, spec.channels, log)
                     if (!enc.isReady) {
-                        log("[AudioMic] ⚠️ 系统不支持 OPUS 硬件/软件编码，跳过 OPUS 麦克风上行 (${sr}Hz)")
+                        lastMicStatus = "OPUS编码不可用"
+                        publishStats()
+                        log("[AudioMic] ⚠️ 系统不支持 OPUS 上行编码，跳过麦克风上行 (${sr}Hz)")
                         enc.release()
                         return
                     }
                     opusEncoder = enc
                 }
-                val rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    sr,
-                    chIn,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf,
+
+                val opened = openAudioRecorderWithFallback(
+                    targetSampleRate = sr,
+                    channelInMask = chIn,
+                    bytesPerFrame = spec.bytesPerFramePcm16,
+                    targetSpf = spf,
                 )
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                    rec.release()
+                if (opened == null) {
+                    lastMicStatus = "麦克风打开失败"
+                    publishStats()
+                    log("[AudioMic] ❌ 所有 AudioSource 与采样率回退均建轨失败 (target=${sr}Hz)，对方将无法听到声音")
                     return
                 }
+                val (rec, captureRate, audioSource) = opened
                 recorder = rec
-                rec.startRecording()
-                log("[AudioMic] ✅ 麦克风上行已启动 (${sr}Hz, codec=${spec.codec.name})")
+                val captureSpf = if (captureRate == sr) {
+                    spf
+                } else {
+                    ((spf.toLong() * captureRate.toLong() + sr / 2L) / sr.toLong()).toInt().coerceAtLeast(160)
+                }
+                val captureBytes = captureSpf * spec.bytesPerFramePcm16
 
-                val pcmBuf = ByteArray(pktBytes)
+                rec.startRecording()
+                val resampleHint = if (captureRate != sr) " (48k->${sr / 1000}k重采样)" else ""
+                lastMicStatus = "通话上行中 (${sr / 1000}kHz ${spec.codec.name})"
+                publishStats()
+                log(
+                    "[AudioMic] ✅ 麦克风上行已启动 (target=${sr}Hz, capture=${captureRate}Hz$resampleHint, " +
+                        "src=$audioSource, spf=$spf, codec=${spec.codec.name}, peerPort=${learnedPeerDataPort})",
+                )
+
+                val captureBuf = ByteArray(captureBytes)
+                var resampleScratch = ByteArray(targetPktBytes)
+                var wireEndianScratch = ByteArray(targetPktBytes)
+                val payloadType = req.streamType and 0x7F
                 var seq = 1
                 var ts = 0L
-                val ssrc = (System.nanoTime() and 0x7FFFFFFFL).toInt()
+                var localTxCount = 0L
+                var consecutiveSilentFrames = 0
+                var silentWarned = false
 
                 while (running.get() && !dataSocket.isClosed) {
                     var read = 0
-                    while (read < pcmBuf.size && running.get()) {
-                        val n = rec.read(pcmBuf, read, pcmBuf.size - read)
+                    while (read < captureBuf.size && running.get()) {
+                        val n = rec.read(captureBuf, read, captureBuf.size - read)
                         if (n <= 0) break
                         read += n
                     }
-                    if (read < pcmBuf.size) continue
+                    if (read < captureBuf.size) continue
+
+                    val framePcmLe: ByteArray = if (captureRate != sr && spec.channels <= 1) {
+                        val (resampled, resampledLen) = CarPlayAudioFormats.resampleMonoPcm16(
+                            srcBytes = captureBuf,
+                            srcLengthBytes = captureBuf.size,
+                            srcRate = captureRate,
+                            dstRate = sr,
+                            dstSampleCount = spf,
+                            scratch = resampleScratch,
+                        )
+                        resampleScratch = resampled
+                        if (resampledLen == resampled.size) resampled else resampled.copyOf(resampledLen)
+                    } else {
+                        captureBuf
+                    }
+
+                    val checkRms = localTxCount < 105L || localTxCount % 250L == 0L
+                    val rmsDb = if (checkRms) CarPlayAudioFormats.computePcm16RmsDbfs(framePcmLe) else -50.0
+                    if (checkRms && !silentWarned) {
+                        if (rmsDb <= -90.0) {
+                            consecutiveSilentFrames++
+                            if (consecutiveSilentFrames >= 100) {
+                                silentWarned = true
+                                log("[AudioMic] ⚠️ 连续 100 帧麦克风采集为纯静音 (${"%.1f".format(rmsDb)}dBFS)，请检查车机麦克风权限/隐私静音或原车蓝牙 HFP 占用")
+                            }
+                        } else {
+                            consecutiveSilentFrames = 0
+                        }
+                    }
 
                     val wirePayload = if (opusEncoder != null) {
-                        val encoded = opusEncoder.encode(pcmBuf)
-                        if (encoded.isEmpty()) {
+                        val encoded = opusEncoder.encode(framePcmLe)
+                        if (encoded.isEmpty() || isOpusHeadMagic(encoded)) {
                             ts += spf.toLong()
                             continue
                         }
                         encoded
+                    } else if (CarPlayAudioFormats.shouldSwapWirePcm16Endian(spec.codec)) {
+                        val (swapped, swappedLen) = CarPlayAudioFormats.swapPcm16Endian(
+                            srcBytes = framePcmLe,
+                            lengthBytes = framePcmLe.size,
+                            scratch = wireEndianScratch,
+                        )
+                        wireEndianScratch = swapped
+                        if (swappedLen == swapped.size) swapped else swapped.copyOf(swappedLen)
                     } else {
-                        pcmBuf
+                        framePcmLe
+                    }
+
+                    val dstPort = learnedPeerDataPort
+                    if (dstPort <= 0) {
+                        ts += spf.toLong()
+                        continue
                     }
 
                     val srtp = crypto.encryptUplinkPacket(
                         pcmPayload = wirePayload,
-                        payloadType = 96,
+                        payloadType = payloadType,
                         sequenceNumber = seq++,
                         timestamp = ts,
-                        ssrc = ssrc,
+                        ssrc = 0,
                     )
                     ts += spf.toLong()
-                    dataSocket.send(DatagramPacket(srtp, srtp.size, req.peerAddress, req.peerDataPort))
+                    dataSocket.send(DatagramPacket(srtp, srtp.size, req.peerAddress, dstPort))
+                    localTxCount++
                     val txTotal = totalTxMicPackets.incrementAndGet()
-                    if (txTotal == 1L || txTotal % 250 == 0L) publishStats()
+                    if (localTxCount == 1L || localTxCount % 250L == 0L) {
+                        log(
+                            "[AudioMic] TX #$localTxCount (pt=$payloadType, payload=${wirePayload.size}B, " +
+                                "rms=${"%.1f".format(rmsDb)}dBFS, dst=${req.peerAddress.hostAddress}:$dstPort)",
+                        )
+                        publishStats()
+                    } else if (txTotal % 250L == 0L) {
+                        publishStats()
+                    }
                 }
             } catch (t: Throwable) {
                 if (running.get()) {
@@ -1356,6 +1604,10 @@ class CarPlayAudioStreamManager(
                 runCatching { opusEncoder?.release() }
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
+                if (lastMicStatus.startsWith("通话上行中")) {
+                    lastMicStatus = "待命"
+                    publishStats()
+                }
             }
         }
     }
@@ -1468,8 +1720,13 @@ class CarPlayAudioStreamManager(
             try {
                 mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
                 val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, ch)
-                fmt.setInteger(MediaFormat.KEY_BIT_RATE, if (sampleRate >= 48_000) 64_000 else 32_000)
-                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, sampleRate * ch * 2 / 25)
+                val bitRate = when {
+                    sampleRate >= 48_000 -> 48_000
+                    sampleRate >= 24_000 -> 32_000
+                    else -> 24_000
+                }
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (sampleRate / 50) * ch * 4)
                 mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 mc.start()
                 codec = mc
@@ -1704,6 +1961,7 @@ class CarPlayAudioStreamManager(
             if (candidate != null) {
                 val healthy = runCatching { candidate.track.state == AudioTrack.STATE_INITIALIZED }.getOrDefault(false)
                 if (healthy) {
+                    runCatching { candidate.track.setVolume(AudioTrack.getMaxVolume()) }
                     return candidate
                 }
                 releaseTrackSafely(candidate.track, flushFirst = false)
@@ -1827,25 +2085,32 @@ class CarPlayAudioStreamManager(
         /**
          * 精确分类 CarPlay 音频流：
          * - `type=101` (AltAudio) 与 `audioType="alert"` 永远归类为头枕导航/提示通道；
+         * - `type=100` 且 `audioType="telephony" / "speechRecognition"` 归类为双向语音流；
          * - `type=100` 且 `audioType="default"`（或空串）：
-         *   在无线 CarPlay 中常承载 16k/24k 单声道系统交互语音或第三方导航（高德/百度）Borrow 播报，
-         *   当关闭 CarPlay 媒体音乐或该流为单声道/低采样语音时，直推头枕导航总线且绝不静音丢弃；
-         * - 仅 `audioType="media"`（及 `type=102/103` 或允许媒体时的立体声 default）归类为媒体流，受 `allowCarPlayMediaPlayback` 控制。
+         *   - 若 `SETUP` 携带 `peerDataPort > 0`（典型如微信语音 / FaceTime / 第三方 VoIP 通话），
+         *     协议表明该流为双向实时语音通话，必须归类为 `isVoiceBiDir = true` 开启车机麦克风上行并走通话总线；
+         *   - 若为单向流（`peerDataPort == 0`），常承载 16k/24k 单声道系统语音或第三方导航 Borrow 播报，
+         *     当关闭 CarPlay 媒体音乐或该流为单声道/低采样语音时直推头枕导航总线且绝不静音丢弃；
+         * - 仅 `audioType="media"`（及 `type=102/103` 或允许媒体时的单向立体声 default）归类为媒体流，受 `allowCarPlayMediaPlayback` 控制。
          */
         fun classifyStream(
             streamType: Int,
             audioType: String,
             spec: CarPlayAudioStreamSpec,
             cfg: AudioRoutingConfig,
+            peerDataPort: Int = 0,
         ): AudioStreamClassification {
-            val isVoiceAudio = audioType.equals("telephony", ignoreCase = true) ||
+            val isExplicitVoiceAudio = audioType.equals("telephony", ignoreCase = true) ||
                 audioType.equals("speechRecognition", ignoreCase = true)
             val isExplicitMedia = audioType.equals("media", ignoreCase = true) ||
                 streamType == 102 ||
                 streamType == 103
             val isDefaultType = audioType.isBlank() || audioType.equals("default", ignoreCase = true)
+            val isDefaultBiDirVoice = streamType == 100 && isDefaultType && peerDataPort > 0
+            val isVoiceAudio = isExplicitVoiceAudio || isDefaultBiDirVoice
             val isDefaultHeadrestRoute = streamType == 100 &&
                 isDefaultType &&
+                !isDefaultBiDirVoice &&
                 (!cfg.allowCarPlayMediaPlayback || spec.channels <= 1 || spec.sampleRate <= 24_000)
             val isNavOrAlert = streamType == 101 ||
                 audioType.equals("alert", ignoreCase = true) ||
@@ -1863,6 +2128,18 @@ class CarPlayAudioStreamManager(
                 suppressPlayback = suppressPlayback,
                 initialTrackSampleRate = initialTrackSampleRate,
             )
+        }
+
+        private fun isOpusHeadMagic(bytes: ByteArray): Boolean {
+            return bytes.size >= 8 &&
+                bytes[0] == 'O'.code.toByte() &&
+                bytes[1] == 'p'.code.toByte() &&
+                bytes[2] == 'u'.code.toByte() &&
+                bytes[3] == 's'.code.toByte() &&
+                bytes[4] == 'H'.code.toByte() &&
+                bytes[5] == 'e'.code.toByte() &&
+                bytes[6] == 'a'.code.toByte() &&
+                bytes[7] == 'd'.code.toByte()
         }
 
         /**

@@ -76,6 +76,7 @@ import com.qqmusic.car.spatial.SpatialRouteRule
 import com.qqmusic.car.spatial.SpatialRoutingMode
 import com.qqmusic.car.spatial.SpatialSchemeMode
 import com.qqmusic.car.spatial.SpatialSourceCategory
+import com.qqmusic.car.spatial.TrackVolumeBalanceState
 import kotlin.math.roundToInt
 
 /**
@@ -98,6 +99,7 @@ internal fun SpatialQuickSheetContent(
     isEqBypassAudition: Boolean,
     activeEqSampleRateHz: Int,
     activeSongGenre: SongGenreInfo?,
+    activeVolumeBalance: TrackVolumeBalanceState = TrackVolumeBalanceState(),
     capability: SpatialCapabilityReport,
     playback: PlaybackUiState,
     pullScope: PullDismissScope,
@@ -310,7 +312,7 @@ internal fun SpatialQuickSheetContent(
                                     },
                                 )
                                 ModeSegmentButton(
-                                    label = if (eqConfig.enabled || eqConfig.loudnessEnabled) "均衡器 ●" else "均衡器",
+                                    label = if (eqConfig.enabled || eqConfig.loudnessEnabled || eqConfig.volumeBalanceEnabled) "均衡器 ●" else "均衡器",
                                     icon = Icons.Rounded.Equalizer,
                                     selected = activeSection == QuickSheetSection.EQUALIZER,
                                     accent = SpatialPalette.Emerald,
@@ -761,6 +763,7 @@ internal fun SpatialQuickSheetContent(
                                     isBypassAudition = isEqBypassAudition,
                                     activeSampleRateHz = activeEqSampleRateHz,
                                     activeSongGenre = activeSongGenre,
+                                    activeVolumeBalance = activeVolumeBalance,
                                     currentSongTitle = playback.currentSong?.title.orEmpty(),
                                     compactMode = false,
                                     inQuickSheet = true,
@@ -840,7 +843,7 @@ internal fun SpatialQuickSheetContent(
                                     onClick = { activeSection = QuickSheetSection.TUNING },
                                 )
                                 ModeSegmentButton(
-                                    label = if (eqConfig.enabled || eqConfig.loudnessEnabled) "均衡器 ●" else "均衡器",
+                                    label = if (eqConfig.enabled || eqConfig.loudnessEnabled || eqConfig.volumeBalanceEnabled) "均衡器 ●" else "均衡器",
                                     icon = Icons.Rounded.Equalizer,
                                     selected = activeSection == QuickSheetSection.EQUALIZER,
                                     accent = SpatialPalette.Emerald,
@@ -861,6 +864,7 @@ internal fun SpatialQuickSheetContent(
                                     isBypassAudition = isEqBypassAudition,
                                     activeSampleRateHz = activeEqSampleRateHz,
                                     activeSongGenre = activeSongGenre,
+                                    activeVolumeBalance = activeVolumeBalance,
                                     currentSongTitle = playback.currentSong?.title.orEmpty(),
                                     compactMode = true,
                                     inQuickSheet = true,

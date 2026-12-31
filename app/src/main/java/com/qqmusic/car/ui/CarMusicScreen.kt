@@ -1570,12 +1570,14 @@ private fun BottomSheetKindHost(
             val liveEqBypass = if (!isFrozen) viewModel.isEqBypassAudition.collectAsState().value else remember { viewModel.isEqBypassAudition.value }
             val liveEqSr = if (!isFrozen) viewModel.activeEqSampleRateHz.collectAsState().value else remember { viewModel.activeEqSampleRateHz.value }
             val liveSongGenre = if (!isFrozen) viewModel.activeSongGenre.collectAsState().value else remember { viewModel.activeSongGenre.value }
+            val liveVolumeBalance = if (!isFrozen) viewModel.activeVolumeBalance.collectAsState().value else remember { viewModel.activeVolumeBalance.value }
             SpatialQuickSheetContent(
                 config = session.spatialConfig,
                 eqConfig = liveEqCfg,
                 isEqBypassAudition = liveEqBypass,
                 activeEqSampleRateHz = liveEqSr,
                 activeSongGenre = liveSongGenre,
+                activeVolumeBalance = liveVolumeBalance,
                 capability = frozenCap.value,
                 playback = playback,
                 pullScope = pullScope,
@@ -2480,12 +2482,14 @@ private fun SpatialTabKeepAliveHost(
         val liveEqBypass = if (visible) viewModel.isEqBypassAudition.collectAsState().value else remember { viewModel.isEqBypassAudition.value }
         val liveEqSr = if (visible) viewModel.activeEqSampleRateHz.collectAsState().value else remember { viewModel.activeEqSampleRateHz.value }
         val liveSongGenre = if (visible) viewModel.activeSongGenre.collectAsState().value else remember { viewModel.activeSongGenre.value }
+        val liveVolumeBalance = if (visible) viewModel.activeVolumeBalance.collectAsState().value else remember { viewModel.activeVolumeBalance.value }
         SpatialAudioPane(
             config = frozen.session.spatialConfig,
             eqConfig = liveEqCfg,
             isEqBypassAudition = liveEqBypass,
             activeEqSampleRateHz = liveEqSr,
             activeSongGenre = liveSongGenre,
+            activeVolumeBalance = liveVolumeBalance,
             capability = frozenCap.value,
             playback = frozen.playback,
             ui = frozen.ui,

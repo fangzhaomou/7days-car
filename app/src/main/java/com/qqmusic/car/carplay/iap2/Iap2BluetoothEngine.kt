@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.BroadcastReceiver
@@ -57,6 +58,23 @@ class Iap2BluetoothEngine(
     companion object {
         val UUID_IAP2_DEV: UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacafe")
         val UUID_IAP2_ACC: UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacaff")
+
+        /** Android Automotive BluetoothProfile.A2DP_SINK (隐藏常量值 11)。 */
+        private const val PROFILE_A2DP_SINK = 11
+
+        /** Android Automotive BluetoothProfile.HEADSET_CLIENT / HFP Client (隐藏常量值 16)。 */
+        private const val PROFILE_HEADSET_CLIENT = 16
+
+        /**
+         * 规范化蓝牙 MAC 字符串（兼容 `AA:BB:CC:DD:EE:FF`、`AA-BB-CC-DD-EE-FF`、`aabbccddeeff`），
+         * 非法格式返回 null。
+         */
+        fun normalizeBluetoothMac(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val hex = raw.trim().replace(":", "").replace("-", "").uppercase()
+            if (hex.length != 12 || !hex.all { it in '0'..'9' || it in 'A'..'F' }) return null
+            return (0 until 12 step 2).joinToString(":") { hex.substring(it, it + 2) }
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -86,6 +104,82 @@ class Iap2BluetoothEngine(
         val prev = carPlayWifiConnected.getAndSet(connected)
         if (prev && !connected) {
             triggerImmediateRetry()
+        }
+    }
+
+    /**
+     * 响应无线 CarPlay 建连与 iPhone `disableBluetooth` 指令：
+     * 仅断开当前已连 CarPlay 的 iPhone 在车机侧的经典蓝牙 HFP Client (16) 与 A2DP Sink (11) 音频链路，
+     * 保留蓝牙配对绑定且不关闭蓝牙开关，避免来电/微信语音时车机蓝牙 HFP 与 CarPlay 抢占通话与麦克风通道。
+     */
+    @SuppressLint("MissingPermission")
+    fun disconnectAudioProfilesForCarPlay(targetMac: String? = null) {
+        if (!hasBluetoothPermission()) return
+        val adapter = runCatching { BluetoothAdapter.getDefaultAdapter() }.getOrNull() ?: return
+        if (!adapter.isEnabled) return
+
+        val wantedMac = normalizeBluetoothMac(targetMac)
+            ?: normalizeBluetoothMac(pinnedTargetMac)
+            ?: normalizeBluetoothMac(targetMacForRetry)
+        val bonded = runCatching { adapter.bondedDevices.orEmpty().toList() }.getOrDefault(emptyList())
+        val targetDevice: BluetoothDevice? = when {
+            wantedMac != null -> bonded.firstOrNull { it.address.equals(wantedMac, ignoreCase = true) }
+                ?: runCatching { adapter.getRemoteDevice(wantedMac) }.getOrNull()
+            else -> bonded.firstOrNull { dev ->
+                val isIap2 = dev.uuids.orEmpty().any { UUID_IAP2_DEV == it.uuid }
+                val connected = runCatching {
+                    val m = BluetoothDevice::class.java.getMethod("isConnected")
+                    (m.invoke(dev) as? Boolean) == true
+                }.getOrDefault(false)
+                isIap2 && connected
+            }
+        }
+        if (targetDevice == null) {
+            log("[iAP2] disableBluetooth 未找到需释放蓝牙音频的已连接 iPhone (target=${targetMac ?: "-"})")
+            return
+        }
+
+        val profilesToDisconnect = listOf(
+            PROFILE_HEADSET_CLIENT to "HFP-Client",
+            PROFILE_A2DP_SINK to "A2DP-Sink",
+        )
+        for ((profileId, profileName) in profilesToDisconnect) {
+            runCatching {
+                adapter.getProfileProxy(
+                    context.applicationContext,
+                    object : BluetoothProfile.ServiceListener {
+                        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                            try {
+                                val connectedDevices = runCatching { proxy.connectedDevices }.getOrDefault(emptyList())
+                                val matched = connectedDevices.firstOrNull {
+                                    it.address.equals(targetDevice.address, ignoreCase = true)
+                                }
+                                if (matched != null) {
+                                    val disconnectMethod = proxy.javaClass.methods.firstOrNull { m ->
+                                        m.name == "disconnect" &&
+                                            m.parameterTypes.size == 1 &&
+                                            m.parameterTypes[0] == BluetoothDevice::class.java
+                                    }
+                                    val ok = disconnectMethod?.let { m ->
+                                        runCatching { m.invoke(proxy, matched) as? Boolean ?: true }.getOrDefault(false)
+                                    } ?: false
+                                    log(
+                                        "[iAP2] ✅ 已请求断开 CarPlay 设备经典蓝牙 $profileName " +
+                                            "(${matched.name ?: matched.address}, ok=$ok，保留配对)",
+                                    )
+                                }
+                            } catch (t: Throwable) {
+                                log("[iAP2] 断开经典蓝牙 $profileName 异常: ${t.message}")
+                            } finally {
+                                runCatching { adapter.closeProfileProxy(profile, proxy) }
+                            }
+                        }
+
+                        override fun onServiceDisconnected(profile: Int) = Unit
+                    },
+                    profileId,
+                )
+            }
         }
     }
 

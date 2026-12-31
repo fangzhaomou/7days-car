@@ -13,12 +13,14 @@ import com.qqmusic.car.carplay.audio.CarPlaySrtpCrypto
 import com.qqmusic.car.carplay.audio.HeadrestTrackKey
 import com.qqmusic.car.carplay.audio.MusicCoexistPolicy
 import com.qqmusic.car.carplay.audio.NaviAudioRoute
+import com.qqmusic.car.carplay.audio.StreamFocusCategory
 import com.qqmusic.car.carplay.audio.pickCarPlayFallbackCoverUrl
 import com.qqmusic.car.data.Song
 import com.qqmusic.car.carplay.crypto.CarPlayCrypto
 import com.qqmusic.car.carplay.hid.CarPlayHidTouch
 import com.qqmusic.car.carplay.hid.CarPlayMediaKey
 import com.qqmusic.car.carplay.iap2.CarPlayIap2OverWifiSession
+import com.qqmusic.car.carplay.iap2.Iap2BluetoothEngine
 import com.qqmusic.car.carplay.iap2.Iap2Codec
 import com.qqmusic.car.carplay.iap2.Iap2MfiProvider
 import com.qqmusic.car.carplay.iap2.Iap2Stage
@@ -35,10 +37,14 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class EmbeddedCarPlayProtocolAndStateTest {
 
@@ -2067,5 +2073,151 @@ class EmbeddedCarPlayProtocolAndStateTest {
         )
         assertEquals(0, receivedArtCount)
         assertTrue("长度不匹配的残缺封面必须回复 FT_FLAG_FAILURE", sentFtFlags.contains(Iap2Codec.FT_FLAG_FAILURE))
+    }
+
+    @Test
+    fun voiceUplinkClassificationRtpHeaderPcm16EndianResamplerAndBtNormalization() {
+        val allowMediaCfg = AudioRoutingConfig(allowCarPlayMediaPlayback = true)
+        val headUnitPriorityCfg = AudioRoutingConfig(allowCarPlayMediaPlayback = false)
+        val opus16 = CarPlayAudioFormats.parse(CarPlayAudioFormats.OPUS_16K_MONO)
+        val opus24 = CarPlayAudioFormats.parse(CarPlayAudioFormats.OPUS_24K_MONO)
+        val pcm16k = CarPlayAudioFormats.parse(CarPlayAudioFormats.PCM_16K_16B_MONO)
+
+        // 1. 微信语音 / FaceTime：type=100 + audioType="default" + peerDataPort > 0 必须识别为双向语音通话并开麦
+        val wechatVoice = CarPlayAudioStreamManager.classifyStream(
+            streamType = 100,
+            audioType = "default",
+            spec = opus16,
+            cfg = allowMediaCfg,
+            peerDataPort = 51234,
+        )
+        assertTrue("微信语音 default+peerDataPort>0 必须开启双向语音上行", wechatVoice.isVoiceBiDir)
+        assertTrue(wechatVoice.isVoiceAudio)
+        assertFalse(wechatVoice.isNavOrAlert)
+        assertFalse(wechatVoice.isCarPlayMedia)
+        assertFalse(wechatVoice.suppressPlayback)
+
+        // 即使在「车机音乐优先」模式下，微信语音通话也不应被归类为导航或静默
+        val wechatVoiceHeadUnitMode = CarPlayAudioStreamManager.classifyStream(
+            streamType = 100,
+            audioType = "default",
+            spec = pcm16k,
+            cfg = headUnitPriorityCfg,
+            peerDataPort = 51234,
+        )
+        assertTrue(wechatVoiceHeadUnitMode.isVoiceBiDir)
+        assertTrue(wechatVoiceHeadUnitMode.isVoiceAudio)
+        assertFalse(wechatVoiceHeadUnitMode.isNavOrAlert)
+
+        // 单向 default（peerDataPort == 0）仍归头枕导航，不误开麦
+        val oneWayDefault = CarPlayAudioStreamManager.classifyStream(
+            streamType = 100,
+            audioType = "default",
+            spec = opus24,
+            cfg = headUnitPriorityCfg,
+            peerDataPort = 0,
+        )
+        assertFalse(oneWayDefault.isVoiceBiDir)
+        assertFalse(oneWayDefault.isVoiceAudio)
+        assertTrue(oneWayDefault.isNavOrAlert)
+
+        // 显式 telephony / speechRecognition 均识别为双向语音
+        val telephony = CarPlayAudioStreamManager.classifyStream(100, "telephony", opus16, allowMediaCfg, peerDataPort = 50000)
+        assertTrue(telephony.isVoiceBiDir && telephony.isVoiceAudio && !telephony.isNavOrAlert)
+        val siri = CarPlayAudioStreamManager.classifyStream(100, "speechRecognition", opus24, allowMediaCfg, peerDataPort = 50001)
+        assertTrue(siri.isVoiceBiDir && siri.isVoiceAudio && !siri.isNavOrAlert)
+
+        // 2. 上行 SRTP 包格式：PT 必须等于 streamType & 0x7F (100)，SSRC=0，8B AAD = header[4..12)，DataStream-Input-Encryption-Key 可解
+        val sharedSecret = ByteArray(32) { (0x51 + it).toByte() }
+        val connId = "7788990011223344"
+        val crypto = CarPlaySrtpCrypto(connId, sharedSecret, null)
+        val uplinkPayload = byteArrayOf(0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88.toByte())
+        val srtpPacket = crypto.encryptUplinkPacket(
+            pcmPayload = uplinkPayload,
+            payloadType = 100,
+            sequenceNumber = 42,
+            timestamp = 3200L,
+            ssrc = 0,
+        )
+        assertEquals(0x80, srtpPacket[0].toInt() and 0xFF)
+        assertEquals(100, srtpPacket[1].toInt() and 0x7F)
+        assertEquals(42, ((srtpPacket[2].toInt() and 0xFF) shl 8) or (srtpPacket[3].toInt() and 0xFF))
+        // SSRC bytes [8..11] 必须全为 0
+        assertEquals(0, srtpPacket[8].toInt())
+        assertEquals(0, srtpPacket[9].toInt())
+        assertEquals(0, srtpPacket[10].toInt())
+        assertEquals(0, srtpPacket[11].toInt())
+        val inputKey = CarPlayCrypto.hkdfSha512(sharedSecret, "DataStream-Salt$connId", "DataStream-Input-Encryption-Key", 32)
+        val nonce12 = ByteArray(12).also { System.arraycopy(srtpPacket, srtpPacket.size - 8, it, 4, 8) }
+        val aad8 = srtpPacket.copyOfRange(4, 12)
+        val cipherWithTag = srtpPacket.copyOfRange(12, srtpPacket.size - 8)
+        val decryptedUplink = CarPlayCrypto.chacha20Poly1305Decrypt(inputKey, nonce12, cipherWithTag, aad8)
+        assertArrayEquals(uplinkPayload, decryptedUplink)
+
+        // 3. 线上 PCM16 网络大端转换判定 + 48k -> 32k/16k 单声道重采样 + RMS 电平计算
+        assertTrue(CarPlayAudioFormats.shouldSwapWirePcm16Endian(CarPlayAudioCodec.PCM_16_LE))
+        assertFalse(CarPlayAudioFormats.shouldSwapWirePcm16Endian(CarPlayAudioCodec.OPUS))
+        assertFalse(CarPlayAudioFormats.shouldSwapWirePcm16Endian(CarPlayAudioCodec.AAC_LC))
+
+        val src48kSamples = 960 // 20ms @ 48kHz
+        val sine48k = ByteArray(src48kSamples * 2)
+        for (i in 0 until src48kSamples) {
+            val s = (sin(2.0 * PI * 1000.0 * i / 48_000.0) * 32767.0).roundToInt().coerceIn(-32768, 32767)
+            sine48k[i * 2] = (s and 0xFF).toByte()
+            sine48k[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
+        val (resampled32k, len32k) = CarPlayAudioFormats.resampleMonoPcm16(
+            srcBytes = sine48k,
+            srcLengthBytes = sine48k.size,
+            srcRate = 48_000,
+            dstRate = 32_000,
+            dstSampleCount = 640,
+        )
+        assertEquals(640 * 2, len32k)
+        val rmsSine = CarPlayAudioFormats.computePcm16RmsDbfs(resampled32k, len32k)
+        assertEquals(-3.01, rmsSine, 0.35)
+        val rmsSilence = CarPlayAudioFormats.computePcm16RmsDbfs(ByteArray(640))
+        assertEquals(-96.0, rmsSilence, 0.01)
+
+        // 4. 焦点槽位隔离（导航 / 通话 / Siri / 媒体互不污染）与纯混音 Duck 抑制策略
+        assertEquals(
+            StreamFocusCategory.NAVIGATION,
+            CarPlayAudioRouter.resolveStreamFocusCategory(101, "default", routeAsNaviHeadrest = true),
+        )
+        assertEquals(
+            StreamFocusCategory.VOICE,
+            CarPlayAudioRouter.resolveStreamFocusCategory(100, "default", routeAsNaviHeadrest = false, routeAsVoiceCall = true),
+        )
+        assertEquals(
+            StreamFocusCategory.VOICE,
+            CarPlayAudioRouter.resolveStreamFocusCategory(100, "speechRecognition"),
+        )
+        assertEquals(
+            StreamFocusCategory.MEDIA,
+            CarPlayAudioRouter.resolveStreamFocusCategory(100, "media"),
+        )
+        assertTrue(CarPlayAudioRouter.shouldSuppressOwnMusicDuck(MusicCoexistPolicy.PURE_MIX_NO_DUCK))
+        assertFalse(CarPlayAudioRouter.shouldSuppressOwnMusicDuck(MusicCoexistPolicy.NAVI_TRANSIENT_DUCK))
+
+        // 5. disableBluetooth MAC 规范化与无 OPUS 编码器时的对称回退
+        assertEquals("AA:BB:CC:DD:EE:FF", Iap2BluetoothEngine.normalizeBluetoothMac("aa:bb:cc:dd:ee:ff"))
+        assertEquals("AA:BB:CC:DD:EE:FF", Iap2BluetoothEngine.normalizeBluetoothMac("aabbccddeeff"))
+        assertEquals("01:23:45:67:89:AB", Iap2BluetoothEngine.normalizeBluetoothMac("01-23-45-67-89-ab"))
+        assertNull(Iap2BluetoothEngine.normalizeBluetoothMac("invalid-mac"))
+
+        val pcmFallbackInfo = CarPlayInfoBuilder.buildInfoMap(
+            preset = DisplayPreset.SPLIT_1632x1344,
+            deviceMac = "02:00:00:00:00:01",
+            bluetoothMac = "02:00:00:00:00:02",
+            pairingUuid = "00000000-0000-0000-0000-000000000001",
+            ed25519PubKey32 = ByteArray(32),
+            opusUplinkSupported = false,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val fmts = pcmFallbackInfo["audioFormats"] as List<Map<String, Any>>
+        val telFmt = fmts.first { it["type"] == 100 && it["audioType"] == "telephony" }
+        assertEquals(telFmt["audioInputFormats"], telFmt["audioOutputFormats"])
+        val telMask = (telFmt["audioInputFormats"] as Number).toLong()
+        assertEquals(0L, telMask and (CarPlayAudioFormats.OPUS_16K_MONO or CarPlayAudioFormats.OPUS_24K_MONO or CarPlayAudioFormats.OPUS_48K_MONO))
     }
 }

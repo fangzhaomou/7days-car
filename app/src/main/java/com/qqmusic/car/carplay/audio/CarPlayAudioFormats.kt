@@ -1,6 +1,9 @@
 package com.qqmusic.car.carplay.audio
 
 import android.media.AudioFormat
+import kotlin.math.log10
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class CarPlayAudioCodec {
     PCM_16_LE,
@@ -151,9 +154,8 @@ object CarPlayAudioFormats {
     }
 
     /**
-     * 构造 AAC-LC (2B) 或 CarPlay AAC-ELD 480-sample (4B) `AudioSpecificConfig` (`csd-0`)。
-     * AAC-ELD 4 字节结构已与领克 08 原厂 `CNativeCodec::openAacEldDecode()` 逐字节对齐
-     * （例如 48k/1ch = `F8 E6 30 00`, 24k/1ch = `F8 EC 30 00`, 16k/1ch = `F8 F0 30 00`）。
+     * 构造 AAC-LC (2B) 或 CarPlay AAC-ELD 480-sample (4B) `AudioSpecificConfig` (`csd-0`)
+     * （ISO/IEC 14496-3 AudioObjectType 39，例如 48k/1ch = `F8 E6 30 00`, 24k/1ch = `F8 EC 30 00`, 16k/1ch = `F8 F0 30 00`）。
      */
     fun buildAacAudioSpecificConfig(isEld: Boolean, sampleRate: Int, channels: Int): ByteArray {
         val freqIdx = when (sampleRate) {
@@ -246,8 +248,15 @@ object CarPlayAudioFormats {
     }
 
     /**
-     * 16-bit PCM 字节序交换（Big-Endian <-> Little-Endian）：
-     * 供 `type=102 (MainHighAudio)` 在协商到 16-bit 大端 PCM 时转换为 Android `AudioTrack` 原生小端。
+     * 判定 CarPlay 音频流线上未压缩 PCM16 是否采用 RFC 3551 L16 网络大端字节序：
+     * CarPlay 协议对 `type=100/101/102` 线性 16-bit PCM 均以 Big-Endian 传输，
+     * 上行发送前需由小端转为大端，下行收到后需由大端转为 Android 原生小端。
+     */
+    fun shouldSwapWirePcm16Endian(codec: CarPlayAudioCodec): Boolean =
+        codec == CarPlayAudioCodec.PCM_16_LE
+
+    /**
+     * 16-bit PCM 字节序交换（Big-Endian <-> Little-Endian）。
      */
     fun swapPcm16Endian(
         srcBytes: ByteArray,
@@ -265,6 +274,70 @@ object CarPlayAudioFormats {
             i += 2
         }
         return dst to alignedLen
+    }
+
+    /**
+     * 单声道 16-bit Little-Endian PCM 线性重采样：
+     * 当车机硬件麦克风不支持协商采样率（例如领克 08 不支持 32kHz 采集）时，
+     * 以 48kHz 采集并平滑重采样至目标帧样本数 [dstSampleCount]（精确对齐 20ms 整帧）。
+     */
+    fun resampleMonoPcm16(
+        srcBytes: ByteArray,
+        srcLengthBytes: Int = srcBytes.size,
+        srcRate: Int,
+        dstRate: Int,
+        dstSampleCount: Int = 0,
+        scratch: ByteArray = ByteArray(0),
+    ): Pair<ByteArray, Int> {
+        val srcSamples = (srcLengthBytes and 0x7FFFFFFE) / 2
+        if (srcSamples <= 0 || srcRate <= 0 || dstRate <= 0) return scratch to 0
+        val outSamples = if (dstSampleCount > 0) {
+            dstSampleCount
+        } else {
+            ((srcSamples.toLong() * dstRate.toLong() + srcRate / 2L) / srcRate.toLong()).toInt().coerceAtLeast(1)
+        }
+        val outLen = outSamples * 2
+        val dst = if (scratch.size >= outLen) scratch else ByteArray(outLen)
+        if (srcRate == dstRate && srcSamples == outSamples) {
+            System.arraycopy(srcBytes, 0, dst, 0, outLen)
+            return dst to outLen
+        }
+        val step = srcSamples.toDouble() / outSamples.toDouble()
+        val lastIdx = srcSamples - 1
+        var d = 0
+        for (i in 0 until outSamples) {
+            val pos = i * step
+            val idx0 = pos.toInt().coerceIn(0, lastIdx)
+            val idx1 = (idx0 + 1).coerceAtMost(lastIdx)
+            val frac = pos - idx0
+            val o0 = idx0 * 2
+            val o1 = idx1 * 2
+            val s0 = (srcBytes[o0].toInt() and 0xFF) or (srcBytes[o0 + 1].toInt() shl 8)
+            val s1 = (srcBytes[o1].toInt() and 0xFF) or (srcBytes[o1 + 1].toInt() shl 8)
+            val interp = (s0 + (s1 - s0) * frac).roundToInt().coerceIn(-32768, 32767)
+            dst[d++] = (interp and 0xFF).toByte()
+            dst[d++] = ((interp ushr 8) and 0xFF).toByte()
+        }
+        return dst to outLen
+    }
+
+    /**
+     * 计算 16-bit Little-Endian PCM 帧的 RMS 电平（dBFS，纯静音返回 -96.0）。
+     */
+    fun computePcm16RmsDbfs(pcm16Le: ByteArray, lengthBytes: Int = pcm16Le.size): Double {
+        val alignedLen = lengthBytes and 0x7FFFFFFE
+        val sampleCount = alignedLen / 2
+        if (sampleCount <= 0) return -96.0
+        var sumSq = 0.0
+        var i = 0
+        while (i < alignedLen) {
+            val sample = (pcm16Le[i].toInt() and 0xFF) or (pcm16Le[i + 1].toInt() shl 8)
+            val norm = sample / 32768.0
+            sumSq += norm * norm
+            i += 2
+        }
+        val rms = sqrt(sumSq / sampleCount)
+        return if (rms <= 1e-5) -96.0 else (20.0 * log10(rms)).coerceIn(-96.0, 0.0)
     }
 
     /** Down-converts packed 24-bit signed little-endian PCM to 16-bit signed little-endian PCM. */

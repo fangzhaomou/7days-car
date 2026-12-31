@@ -275,13 +275,15 @@ class CarPlaySrtpCrypto(
 
     /**
      * Composes and encrypts an outgoing uplink UDP RTP/SRTP audio packet (Mic -> iPhone).
+     * Per Apple CarPlay audio RTP conventions, `payloadType` matches `streamType & 0x7F` (100 for MainAudio)
+     * and `ssrc` is fixed to 0.
      */
     fun encryptUplinkPacket(
         pcmPayload: ByteArray,
-        payloadType: Int = 96,
+        payloadType: Int = 100,
         sequenceNumber: Int,
         timestamp: Long,
-        ssrc: Int,
+        ssrc: Int = 0,
         aadOffset: Int = lockedAadOffset,
     ): ByteArray {
         val header = ByteArray(12)

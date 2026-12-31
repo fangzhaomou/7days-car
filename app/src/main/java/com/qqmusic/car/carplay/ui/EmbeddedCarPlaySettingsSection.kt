@@ -1,10 +1,13 @@
 package com.qqmusic.car.carplay.ui
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -38,6 +41,8 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.PhoneIphone
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -129,8 +134,30 @@ internal fun EmbeddedCarPlaySettingsContent() {
     var localHint by remember { mutableStateOf("") }
     var logsExpanded by remember { mutableStateOf(false) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        EmbeddedCarPlayManager.refreshMicPermission()
+        localHint = if (granted) {
+            "麦克风权限已授予，CarPlay 电话、微信语音与 Siri 上行已就绪"
+        } else {
+            "系统未授予麦克风权限；若不再弹出授权框，请点击「系统权限页」手动开启麦克风"
+        }
+    }
+
     LaunchedEffect(Unit) {
         EmbeddedCarPlayManager.refreshEnvironment(probeMfi = true)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                EmbeddedCarPlayManager.refreshMicPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // 同步车机桌面地图源变化
@@ -271,6 +298,62 @@ internal fun EmbeddedCarPlaySettingsContent() {
                         label = if (isTakenOver) "内嵌无线接管中" else if (canOneClickTakeover) "待一键接管" else "不可接管",
                         ok = isTakenOver,
                     )
+                    ReadinessCheckChip(
+                        icon = if (state.micPermissionGranted) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                        label = if (state.micPermissionGranted) "麦克风已授权" else "麦克风未授权",
+                        ok = state.micPermissionGranted,
+                    )
+                }
+
+                if (!state.micPermissionGranted) {
+                    Surface(
+                        shape = RoundedCornerShape(11.dp),
+                        color = Color(0x1FF59E0B),
+                        border = BorderStroke(0.8.dp, Color(0x55F59E0B)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MicOff,
+                                contentDescription = null,
+                                tint = accentAmber,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "CarPlay 打电话、微信语音与 Siri 需要车机麦克风权限，未授权时对方听不到声音",
+                                color = CarColors.TextPrimary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.5.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            CarPlaySmallActionButton(
+                                icon = Icons.Rounded.Mic,
+                                label = "授权麦克风",
+                                highlight = true,
+                                onClick = {
+                                    localHint = ""
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                },
+                            )
+                            CarPlaySmallActionButton(
+                                icon = Icons.Rounded.PlayArrow,
+                                label = "系统权限页",
+                                onClick = {
+                                    runCatching {
+                                        val intent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${context.packageName}"),
+                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        context.startActivity(intent)
+                                    }
+                                },
+                            )
+                        }
+                    }
                 }
 
                 // 三态主动作条：满足条件 -> 一键接管；已接管 -> 恢复原厂；不满足 -> 仅重新检测
@@ -1070,10 +1153,10 @@ internal fun EmbeddedCarPlaySettingsContent() {
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text = if (state.videoStats.active) {
-                            "${state.videoStats.width}×${state.videoStats.height} ${state.videoStats.fps}fps"
-                        } else {
-                            state.audioStats.routedBus.takeIf { it != "-" } ?: state.iap2Stage.label
+                        text = when {
+                            state.audioStats.micStatus != "待命" -> state.audioStats.micStatus
+                            state.videoStats.active -> "${state.videoStats.width}×${state.videoStats.height} ${state.videoStats.fps}fps"
+                            else -> state.audioStats.routedBus.takeIf { it != "-" } ?: state.iap2Stage.label
                         },
                         color = CarColors.TextMuted,
                         fontSize = 11.sp,

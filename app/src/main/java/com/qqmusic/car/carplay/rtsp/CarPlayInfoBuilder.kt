@@ -188,13 +188,13 @@ object CarPlayInfoBuilder {
                 "type" to 100,
                 "audioType" to "telephony",
                 "audioInputFormats" to telephonyInputMask,
-                "audioOutputFormats" to FMT_WIRELESS_TELEPHONY_IO,
+                "audioOutputFormats" to if (opusUplinkSupported) FMT_WIRELESS_TELEPHONY_IO else telephonyInputMask,
             ),
             linkedMapOf<String, Any>(
                 "type" to 100,
                 "audioType" to "speechRecognition",
                 "audioInputFormats" to speechInputMask,
-                "audioOutputFormats" to FMT_WIRELESS_SPEECH_IO,
+                "audioOutputFormats" to if (opusUplinkSupported) FMT_WIRELESS_SPEECH_IO else speechInputMask,
             ),
             linkedMapOf<String, Any>(
                 "type" to 102,

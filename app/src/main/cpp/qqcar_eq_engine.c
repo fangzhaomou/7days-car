@@ -36,6 +36,7 @@ typedef struct {
     int activeIndices[QQCAR_EQ_TOTAL_SLOTS];
     int activeCount;
     double preampLin;
+    double trackGainLin;
     double effectivePreampDb;
     double autoCompDb;
     int fullyBypassed;
@@ -47,6 +48,7 @@ typedef struct {
     int autoPreamp;
     int loudnessEnabled;
     double loudnessStrength;
+    double trackGainDb;
     int bandCount;
     QqCarEqBandSpec bands[QQCAR_EQ_MAX_BANDS];
 } EqConfigSnapshot;
@@ -539,7 +541,8 @@ static int snapshot_equals(const EqConfigSnapshot* a, const EqConfigSnapshot* b)
         a->loudnessEnabled != b->loudnessEnabled ||
         a->bandCount != b->bandCount ||
         fabs(a->preampDb - b->preampDb) > 1e-5 ||
-        fabs(a->loudnessStrength - b->loudnessStrength) > 1e-5) {
+        fabs(a->loudnessStrength - b->loudnessStrength) > 1e-5 ||
+        fabs(a->trackGainDb - b->trackGainDb) > 1e-4) {
         return 0;
     }
     for (int i = 0; i < a->bandCount; ++i) {
@@ -628,10 +631,15 @@ static void populate_bank_from_snapshot(EqFilterBank* bank, int sampleRate, cons
         }
     }
     double totalPreampDb = clamp_d(manualPreamp + autoCompDb, -60.0, 12.0);
+    double safeTrackGainDb = clamp_d(cfg->trackGainDb, -24.0, 12.0);
+    double combinedLinearDb = clamp_d(totalPreampDb + safeTrackGainDb, -60.0, 18.0);
     bank->autoCompDb = autoCompDb;
     bank->effectivePreampDb = totalPreampDb;
-    bank->preampLin = db_to_lin(totalPreampDb);
-    bank->fullyBypassed = (bank->activeCount == 0 && fabs(bank->preampLin - 1.0) <= 1e-5) ? 1 : 0;
+    bank->trackGainLin = db_to_lin(safeTrackGainDb);
+    bank->preampLin = db_to_lin(combinedLinearDb);
+    bank->fullyBypassed = (bank->activeCount == 0 &&
+        fabs(bank->preampLin - 1.0) <= 1e-5 &&
+        fabs(bank->trackGainLin - 1.0) <= 1e-5) ? 1 : 0;
 }
 
 static void clear_bank_delays(EqFilterBank* bank) {
@@ -695,6 +703,7 @@ void qqcar_eq_configure(
     int autoPreamp,
     int loudnessEnabled,
     double loudnessStrength,
+    double trackGainDb,
     int bandCount,
     const QqCarEqBandSpec* bands
 ) {
@@ -707,6 +716,7 @@ void qqcar_eq_configure(
     nextCfg.autoPreamp = autoPreamp ? 1 : 0;
     nextCfg.loudnessEnabled = loudnessEnabled ? 1 : 0;
     nextCfg.loudnessStrength = clamp_d(loudnessStrength, 0.0, 1.0);
+    nextCfg.trackGainDb = clamp_d(trackGainDb, -24.0, 12.0);
 
     int safeBands = bandCount;
     if (safeBands < 0) safeBands = 0;
@@ -942,9 +952,14 @@ int qqcar_eq_process_inplace(
                 break;
             }
             int remaining = totalFrames - frameIdx;
+            int applyLfeTrackGain = (eng->skipLfeChannel && fabs(cur->trackGainLin - 1.0) > 1e-5) ? 1 : 0;
             for (int f = 0; f < remaining; ++f) {
                 for (int c = 0; c < ch; ++c) {
                     if (eng->skipLfeChannel && c == 3) {
+                        if (applyLfeTrackGain) {
+                            double lx = read_sample_norm(ptr, pcmFormat) * cur->trackGainLin;
+                            write_sample_norm(ptr, pcmFormat, soft_limit_transparent(lx));
+                        }
                         ptr += bps;
                         continue;
                     }
@@ -961,6 +976,8 @@ int qqcar_eq_process_inplace(
             EqFilterBank* newBank = &eng->banks[1 - eng->activeBank];
             int xfadeLen = eng->hasPendingConfig ? eng->xfadeFastFrames : eng->xfadeTotalFrames;
             if (xfadeLen < 64) xfadeLen = 64;
+            int applyLfeXfade = (eng->skipLfeChannel &&
+                (fabs(oldBank->trackGainLin - 1.0) > 1e-5 || fabs(newBank->trackGainLin - 1.0) > 1e-5)) ? 1 : 0;
 
             while (frameIdx < totalFrames && eng->xfadePos < xfadeLen) {
                 double progress = (double)(eng->xfadePos + 1) / (double)xfadeLen;
@@ -968,6 +985,11 @@ int qqcar_eq_process_inplace(
                 double oneMinusT = 1.0 - t;
                 for (int c = 0; c < ch; ++c) {
                     if (eng->skipLfeChannel && c == 3) {
+                        if (applyLfeXfade) {
+                            double lfeGain = oneMinusT * oldBank->trackGainLin + t * newBank->trackGainLin;
+                            double lx = read_sample_norm(ptr, pcmFormat) * lfeGain;
+                            write_sample_norm(ptr, pcmFormat, soft_limit_transparent(lx));
+                        }
                         ptr += bps;
                         continue;
                     }

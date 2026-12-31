@@ -125,6 +125,9 @@ import com.qqmusic.car.spatial.EqPreset
 import com.qqmusic.car.spatial.EqResponseMath
 import com.qqmusic.car.spatial.EqSavedSnapshot
 import com.qqmusic.car.spatial.SongGenreInfo
+import com.qqmusic.car.spatial.TrackVolumeBalanceReason
+import com.qqmusic.car.spatial.TrackVolumeBalanceState
+import com.qqmusic.car.spatial.VolumeBalanceTarget
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -170,6 +173,7 @@ internal fun EqualizerConsoleView(
     isBypassAudition: Boolean,
     activeSampleRateHz: Int = 0,
     activeSongGenre: SongGenreInfo? = null,
+    activeVolumeBalance: TrackVolumeBalanceState = TrackVolumeBalanceState(),
     currentSongTitle: String = "",
     compactMode: Boolean = false,
     inQuickSheet: Boolean = false,
@@ -239,7 +243,7 @@ internal fun EqualizerConsoleView(
         isBypassAudition -> SpatialPalette.Amber
         displayConfig.enabled && genreResolution.isAutoOverridden -> SpatialPalette.Violet
         displayConfig.enabled -> SpatialPalette.Emerald
-        displayConfig.loudnessEnabled -> SpatialPalette.Sky
+        displayConfig.loudnessEnabled || displayConfig.volumeBalanceEnabled -> SpatialPalette.Sky
         else -> SpatialPalette.BypassSlate
     }
     val hasUnsavedChanges = remember(displayConfig) { displayConfig.hasUnsavedChanges() }
@@ -505,12 +509,13 @@ internal fun EqualizerConsoleView(
                 )
             }
 
-            // 5. 独立专业扩展卡片（智能曲风 EQ、ISO 226 等响度、自动防削顶、CarPlay 联动与手动前级）
+            // 5. 独立专业扩展卡片（智能曲风 EQ、曲目音量均衡、ISO 226 等响度、自动防削顶、CarPlay 联动与手动前级）
             EqAcousticControlsSection(
                 config = config,
                 effectiveConfig = displayConfig,
                 snapshot = curveSnapshot,
                 genreResolution = genreResolution,
+                activeVolumeBalance = activeVolumeBalance,
                 currentSongTitle = currentSongTitle,
                 wide = isWide,
                 focusedSliderIdx = focusedSliderIdx,
@@ -724,7 +729,7 @@ private fun EqTopControlBar(
     onReset: () -> Unit,
 ) {
     // 处于原声对比态时始终允许切回，绝不锁死（解决 P1-18）
-    val canAudition = config.enabled || config.loudnessEnabled || isBypassAudition
+    val canAudition = config.enabled || config.loudnessEnabled || config.volumeBalanceEnabled || isBypassAudition
 
     val powerPill: @Composable () -> Unit = {
         val bg by animateColorAsState(
@@ -2147,6 +2152,7 @@ private fun EqAcousticControlsSection(
     effectiveConfig: EqConfig,
     snapshot: EqCurveSnapshot,
     genreResolution: EqGenreResolution,
+    activeVolumeBalance: TrackVolumeBalanceState,
     currentSongTitle: String,
     wide: Boolean,
     focusedSliderIdx: Int,
@@ -2289,6 +2295,150 @@ private fun EqAcousticControlsSection(
                             color = SpatialPalette.Violet,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val volumeBalanceCard: @Composable (Modifier) -> Unit = { mod ->
+        val selectedTarget = remember(config.volumeBalanceTargetLufs) {
+            VolumeBalanceTarget.nearestTo(config.volumeBalanceTargetLufs)
+        }
+        val statusText = remember(config.volumeBalanceEnabled, config.volumeBalanceTargetLufs, activeVolumeBalance) {
+            if (!config.volumeBalanceEnabled) {
+                "默认关闭 · 整曲固定增益拉平歌间音量差，不改变高低音与动态起伏"
+            } else {
+                activeVolumeBalance.summaryText()
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = SpatialPalette.SurfacePanel,
+            border = BorderStroke(
+                0.85.dp,
+                if (config.volumeBalanceEnabled) SpatialPalette.Sky.copy(alpha = 0.48f) else SpatialPalette.Hairline,
+            ),
+            modifier = mod,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(SpatialPalette.Sky.copy(alpha = if (config.volumeBalanceEnabled) 0.20f else 0.10f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = SpatialPalette.Sky,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "曲目音量均衡（ReplayGain）",
+                                color = CarColors.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = statusText,
+                                color = if (config.volumeBalanceEnabled &&
+                                    activeVolumeBalance.reason == TrackVolumeBalanceReason.APPLIED
+                                ) {
+                                    SpatialPalette.Sky
+                                } else {
+                                    CarColors.TextMuted
+                                },
+                                fontSize = 10.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = config.volumeBalanceEnabled,
+                        onCheckedChange = { checked ->
+                            onUpdateConfig { it.copy(volumeBalanceEnabled = checked) }
+                            onFlushConfig()
+                            onNotifyToast(
+                                if (checked) "已开启曲目音量均衡（整曲固定增益 · 保留原动态）"
+                                else "已关闭曲目音量均衡，恢复原曲响度",
+                            )
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = SpatialPalette.Sky,
+                        ),
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = config.volumeBalanceEnabled,
+                    enter = expandVertically(CarMotion.enterTween(160)) + fadeIn(CarMotion.enterTween(140)),
+                    exit = shrinkVertically(CarMotion.exitTween(120)) + fadeOut(CarMotion.exitTween(100)),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            VolumeBalanceTarget.entries.forEach { preset ->
+                                val active = selectedTarget == preset
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (active) SpatialPalette.Sky.copy(alpha = 0.20f)
+                                            else SpatialPalette.SurfaceElevated,
+                                        )
+                                        .border(
+                                            0.8.dp,
+                                            if (active) SpatialPalette.Sky.copy(alpha = 0.55f) else SpatialPalette.Hairline,
+                                            RoundedCornerShape(10.dp),
+                                        )
+                                        .tactileClickable(pressedScale = 0.96f, haptic = true) {
+                                            onUpdateConfig { it.copy(volumeBalanceTargetLufs = preset.targetLufs) }
+                                            onFlushConfig()
+                                        }
+                                        .padding(vertical = 7.dp, horizontal = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = preset.shortLabel,
+                                        color = if (active) SpatialPalette.Sky else CarColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = selectedTarget.hint,
+                            color = CarColors.TextMuted,
+                            fontSize = 10.sp,
+                            maxLines = 2,
                         )
                     }
                 }
@@ -2505,6 +2655,7 @@ private fun EqAcousticControlsSection(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 autoGenreCard(Modifier.fillMaxWidth())
+                volumeBalanceCard(Modifier.fillMaxWidth())
                 loudnessCard(Modifier.fillMaxWidth())
             }
             preampAndCarPlayCard(Modifier.weight(1f))
@@ -2512,6 +2663,7 @@ private fun EqAcousticControlsSection(
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             autoGenreCard(Modifier.fillMaxWidth())
+            volumeBalanceCard(Modifier.fillMaxWidth())
             loudnessCard(Modifier.fillMaxWidth())
             preampAndCarPlayCard(Modifier.fillMaxWidth())
         }

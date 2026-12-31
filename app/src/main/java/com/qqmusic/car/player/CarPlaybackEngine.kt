@@ -72,6 +72,9 @@ import com.qqmusic.car.spatial.SpatialLayout
 import com.qqmusic.car.spatial.SpatialRoutingMode
 import com.qqmusic.car.spatial.SpatialSchemeMode
 import com.qqmusic.car.spatial.SpatialSourceCategory
+import com.qqmusic.car.spatial.TrackVolumeBalanceState
+import com.qqmusic.car.spatial.TrackVolumeBalancer
+import com.qqmusic.car.spatial.TrackVolumeMeta
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -251,6 +254,28 @@ class CarPlaybackEngine(
     /** 播放页与顶栏「母带」旁局部订阅的轻量曲风 + 实际生效 EQ 微标流（0 全局重组）。 */
     val eqLiveBadgeState: StateFlow<EqLiveBadgeState> = _eqLiveBadgeState.asStateFlow()
 
+    private val _activeVolumeBalance = MutableStateFlow(
+        TrackVolumeBalancer.compute(
+            enabled = sessionStore.currentEqConfig.volumeBalanceEnabled,
+            targetLufs = sessionStore.currentEqConfig.volumeBalanceTargetLufs,
+            meta = null,
+            hasCurrentTrack = false,
+            isMultichannelSource = false,
+        ),
+    )
+    /** 当前播放曲目的固定音量均衡实时状态流（默认关闭，仅调音台局部订阅，0 全局重组）。 */
+    val activeVolumeBalance: StateFlow<TrackVolumeBalanceState> = _activeVolumeBalance.asStateFlow()
+
+    /** 已补查的曲目官方响度缓存（内存 LRU 256 槽，避免重复请求单曲详情）。 */
+    private val trackVolumeMetaCache = object : LruCache<String, TrackVolumeMeta>(256) {}
+    @Volatile
+    private var activeVolumeSourceSong: Song? = null
+    @Volatile
+    private var activeTrackVolumeMeta: TrackVolumeMeta? = null
+    @Volatile
+    private var activeTrackIsMultichannelSource: Boolean = false
+    private var volumeMetaFetchJob: Job? = null
+
     private val eqProcessor = CarEqAudioProcessor(
         onActiveSampleRateChanged = { sr ->
             _activeEqSampleRateHz.value = sr
@@ -377,12 +402,26 @@ class CarPlaybackEngine(
     @Volatile
     private var nativeVorbisMultichannelSource: Boolean = false
 
+    private val audioFocusManager by lazy {
+        CarAudioFocusManager(
+            context = context,
+            scope = scope,
+            isPlayerPlaying = { exoInitialized && (exoPlayer.isPlaying || exoPlayer.playWhenReady) },
+            getPlayerVolume = { if (exoInitialized) exoPlayer.volume else 1f },
+            setPlayerVolume = { vol -> if (exoInitialized) exoPlayer.volume = vol },
+            pausePlayerForFocusLoss = { if (exoInitialized) exoPlayer.pause() },
+            resumePlayerAfterTransientLoss = { if (exoInitialized) exoPlayer.play() },
+            shouldSuppressDuck = { EmbeddedCarPlayManager.isOwnPureMixNaviFocusActive() },
+        )
+    }
+
     init {
         AppMemoryCacheRegistry.register(
             name = "playback_lyric_and_preload",
             isImageCache = false,
             trimToFraction = { frac ->
                 lyricMemoryCache.trimToSize((lyricMemoryCache.size() * frac).toInt().coerceAtLeast(8))
+                trackVolumeMetaCache.trimToSize((trackVolumeMetaCache.size() * frac).toInt().coerceAtLeast(16))
                 if (frac <= 0.25f && preloadCache.size > 8) {
                     val oldest = preloadCache.entries.sortedBy { it.value.resolvedAtMs }.take(preloadCache.size - 8)
                     oldest.forEach { preloadCache.remove(it.key) }
@@ -390,6 +429,7 @@ class CarPlaybackEngine(
             },
             clearAll = {
                 lyricMemoryCache.evictAll()
+                trackVolumeMetaCache.evictAll()
                 preloadCache.clear()
             },
         )
@@ -466,6 +506,11 @@ class CarPlaybackEngine(
         )
         _lyricIndexState.value = -1
         refreshSongGenreFor(song)
+        updateTrackVolumeContext(
+            effectiveSong = song,
+            isMultichannelSource = false,
+            allowAsyncLookup = false,
+        )
     }
 
     /** 后台 IO 线程异步恢复完整 120 首历史队列（若用户在恢复完成前已手动切歌，自动放弃覆盖）。 */
@@ -913,7 +958,8 @@ class CarPlaybackEngine(
         ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
             .setLoadControl(loadControl)
-            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            // 由 CarAudioFocusManager 接管焦点与 550ms 余弦平滑 Ducking 恢复，消除提示音结束后 20%->100% 瞬间炸响
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ false)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
@@ -991,17 +1037,93 @@ class CarPlaybackEngine(
         }
     }
 
-    /** 结合当前歌曲流派无损解析实际生效的 EQ 配置并热下发到 C11 双银行淡化引擎（0 爆音，不覆盖用户手工曲线）。 */
+    /** 结合当前歌曲流派与官方曲目响度元数据无损解析实际生效的 EQ + 固定音量均衡配置并热下发到 C11 引擎（0 爆音）。 */
     private fun syncEffectiveEq(
         baseConfig: EqConfig = sessionStore.currentEqConfig,
         genre: SongGenreInfo? = _activeSongGenre.value,
     ) {
         val resolved = baseConfig.resolveForGenre(genre)
-        eqProcessor.updateConfig(resolved.effectiveConfig, bypassAudition = eqBypassAuditionReference)
+        val curSong = activeVolumeSourceSong ?: _state.value.currentSong
+        val effectiveMeta = activeTrackVolumeMeta
+            ?: resolveKnownVolumeMeta(curSong)
+        if (effectiveMeta != null && activeTrackVolumeMeta == null) {
+            activeTrackVolumeMeta = effectiveMeta
+        }
+        val balanceState = TrackVolumeBalancer.compute(
+            enabled = baseConfig.volumeBalanceEnabled,
+            targetLufs = baseConfig.volumeBalanceTargetLufs,
+            meta = effectiveMeta,
+            hasCurrentTrack = curSong != null && !curSong.isCarPlayVirtual,
+            isMultichannelSource = activeTrackIsMultichannelSource,
+        )
+        _activeVolumeBalance.value = balanceState
+        eqProcessor.updateConfig(
+            config = resolved.effectiveConfig,
+            bypassAudition = eqBypassAuditionReference,
+            trackGainDb = balanceState.appliedGainDb,
+        )
         _eqLiveBadgeState.value = baseConfig.buildLiveBadge(genre = genre, isBypassAudition = eqBypassAuditionReference)
+        if (baseConfig.volumeBalanceEnabled && effectiveMeta == null && curSong != null && !curSong.isCarPlayVirtual) {
+            maybeFetchMissingVolumeMetaAsync(curSong)
+        } else if (!baseConfig.volumeBalanceEnabled) {
+            volumeMetaFetchJob?.cancel()
+            volumeMetaFetchJob = null
+        }
     }
 
-    /** 实时热更新专业 EQ / PEQ / ISO 226 等响度配置（0 中断、双银行 LTI 交叉淡化 0 爆音）。 */
+    private fun resolveKnownVolumeMeta(song: Song?): TrackVolumeMeta? {
+        if (song == null || song.isCarPlayVirtual) return null
+        TrackVolumeMeta.fromSong(song)?.let { return it }
+        return trackVolumeMetaCache.get(song.mid)
+    }
+
+    /** 更新当前实际播放曲目的响度元数据与声道属性（仅在用户开启音量均衡且老缓存缺失标签时才静默补查）。 */
+    private fun updateTrackVolumeContext(
+        effectiveSong: Song?,
+        fallbackSong: Song? = null,
+        isMultichannelSource: Boolean,
+        allowAsyncLookup: Boolean = true,
+    ) {
+        volumeMetaFetchJob?.cancel()
+        volumeMetaFetchJob = null
+        activeVolumeSourceSong = effectiveSong ?: fallbackSong
+        activeTrackIsMultichannelSource = isMultichannelSource
+        val meta = resolveKnownVolumeMeta(effectiveSong)
+            ?: resolveKnownVolumeMeta(fallbackSong)
+        activeTrackVolumeMeta = meta
+        if (meta != null) {
+            effectiveSong?.mid?.takeIf { it.isNotBlank() }?.let { trackVolumeMetaCache.put(it, meta) }
+        }
+        syncEffectiveEq()
+        if (allowAsyncLookup &&
+            sessionStore.currentEqConfig.volumeBalanceEnabled &&
+            meta == null &&
+            effectiveSong != null &&
+            !effectiveSong.isCarPlayVirtual
+        ) {
+            maybeFetchMissingVolumeMetaAsync(effectiveSong)
+        }
+    }
+
+    private fun maybeFetchMissingVolumeMetaAsync(song: Song) {
+        if (song.mid.isBlank() || song.isCarPlayVirtual) return
+        if (trackVolumeMetaCache.get(song.mid) != null) return
+        if (volumeMetaFetchJob?.isActive == true && activeVolumeSourceSong?.mid == song.mid) return
+        volumeMetaFetchJob?.cancel()
+        volumeMetaFetchJob = scope.launch {
+            val fetched = withContext(Dispatchers.IO) {
+                runCatching { repository.fetchTrackByMid(song.mid, song.songType) }.getOrNull()
+            } ?: return@launch
+            val meta = TrackVolumeMeta.fromSong(fetched) ?: return@launch
+            trackVolumeMetaCache.put(song.mid, meta)
+            if (activeVolumeSourceSong?.mid == song.mid || _state.value.currentSong?.mid == song.mid) {
+                activeTrackVolumeMeta = meta
+                syncEffectiveEq()
+            }
+        }
+    }
+
+    /** 实时热更新专业 EQ / PEQ / ISO 226 等响度 / 曲目音量均衡配置（0 中断、双银行 LTI 交叉淡化 0 爆音）。 */
     fun applyEqConfig(config: EqConfig) {
         syncEffectiveEq(baseConfig = config)
     }
@@ -1145,6 +1267,16 @@ class CarPlaybackEngine(
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) {
+                if (!audioFocusManager.ensureFocusForPlay()) {
+                    exoPlayer.pause()
+                }
+            } else {
+                audioFocusManager.onUserPaused()
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) {
@@ -1501,7 +1633,11 @@ class CarPlaybackEngine(
             radioAdvanceJob?.cancel()
             cancelActivePreload()
             playJob?.cancel()
-            if (exoInitialized) exoPlayer.stop()
+            if (exoInitialized) {
+                exoPlayer.stop()
+                audioFocusManager.abandonFocus()
+            }
+            updateTrackVolumeContext(effectiveSong = null, isMultichannelSource = false, allowAsyncLookup = false)
             plannedNextIndex = -1
             pendingResumePositionMs = 0L
             _state.update {
@@ -1639,7 +1775,9 @@ class CarPlaybackEngine(
             if (exoPlayer.playbackState == Player.STATE_ENDED) {
                 exoPlayer.seekTo(0L)
             }
-            exoPlayer.play()
+            if (audioFocusManager.ensureFocusForPlay()) {
+                exoPlayer.play()
+            }
         }
         if (cur.mid.isBlank()) return
     }
@@ -1653,7 +1791,9 @@ class CarPlaybackEngine(
             pendingResumePositionMs = 0L
             loadAndPlayCurrent(startPositionMs = resumeMs, autoPlay = true)
         } else {
-            exoPlayer.play()
+            if (audioFocusManager.ensureFocusForPlay()) {
+                exoPlayer.play()
+            }
         }
     }
 
@@ -1688,6 +1828,7 @@ class CarPlaybackEngine(
         if (hadActivePipeline) {
             exoPlayer.stop()
         }
+        audioFocusManager.abandonFocus()
         if (_state.value.isPlaying || _state.value.isLoading) {
             _state.update { it.copy(isPlaying = false, isLoading = false) }
         }
@@ -2272,6 +2413,17 @@ class CarPlaybackEngine(
                     emitState = false,
                 )
 
+                // 在 setMediaItem / prepare / play 之前同步完成流派 EQ 与曲目级固定响度，杜绝开播半秒后突然跳音
+                if (replaced != null && song.genreCode <= 0 && replaced.genreCode > 0) {
+                    refreshSongGenreFor(song, fallbackGenreCode = replaced.genreCode)
+                }
+                updateTrackVolumeContext(
+                    effectiveSong = replaced ?: song,
+                    fallbackSong = song,
+                    isMultichannelSource = playInfo.quality.isMultichannelSource,
+                    allowAsyncLookup = true,
+                )
+
                 val shouldNotifyReplacement = playInfo.replaceNotice.isNotBlank() &&
                     !(overrideQualityChain != null && startPositionMs > 0L)
 
@@ -2295,17 +2447,15 @@ class CarPlaybackEngine(
                         playbackNoticeNonce = if (shouldNotifyReplacement) it.playbackNoticeNonce + 1L else it.playbackNoticeNonce,
                     )
                 }
-                if (autoPlay) {
+                val canAutoPlay = if (autoPlay) {
                     EmbeddedCarPlayManager.yieldMediaAudioForHeadUnitPlayback()
+                    audioFocusManager.ensureFocusForPlay()
+                } else {
+                    false
                 }
                 exoPlayer.setMediaItem(item, startPositionMs.coerceAtLeast(0L))
                 exoPlayer.prepare()
-                exoPlayer.playWhenReady = autoPlay
-
-                // 同版本替换后若原曲缺少 genreCode，则零请求直接继承替换曲目自带的 genreCode
-                if (replaced != null && song.genreCode <= 0 && replaced.genreCode > 0) {
-                    refreshSongGenreFor(song, fallbackGenreCode = replaced.genreCode)
-                }
+                exoPlayer.playWhenReady = canAutoPlay
                 // 同版本替换后若原曲缺歌词或时长差 > 3 秒，按新 songMid 补齐/对齐歌词时间轴
                 if (replaced != null && replaced.mid != song.mid && preloaded == null) {
                     val durationDiff = if (song.durationSec > 0 && replaced.durationSec > 0) {
@@ -2331,7 +2481,10 @@ class CarPlaybackEngine(
                     }
                 }
             }.onFailure { err ->
-                if (exoInitialized) exoPlayer.stop()
+                if (exoInitialized) {
+                    exoPlayer.stop()
+                    audioFocusManager.abandonFocus()
+                }
                 _state.update {
                     it.copy(
                         isPlaying = false,
@@ -2437,7 +2590,9 @@ class CarPlaybackEngine(
         snapshotJob?.cancel()
         initialProbeJob?.cancel()
         vehicleProbeJob?.cancel()
+        volumeMetaFetchJob?.cancel()
         if (exoInitialized) {
+            runCatching { audioFocusManager.release() }
             runCatching { exoPlayer.release() }
         }
         spatialProcessor.releaseAllCachedEngines()
@@ -2449,6 +2604,7 @@ class CarPlaybackEngine(
         audioCacheDbProvider = null
         preloadCache.clear()
         lyricMemoryCache.evictAll()
+        trackVolumeMetaCache.evictAll()
         scope.cancel()
     }
 

@@ -47,6 +47,7 @@ Java_com_qqmusic_car_spatial_EqNativeEngine_nativeConfigure(
     jboolean autoPreamp,
     jboolean loudnessEnabled,
     jfloat loudnessStrength,
+    jfloat trackGainDb,
     jint bandCount,
     jintArray bandEnabledArr,
     jintArray bandTypeArr,
@@ -106,6 +107,7 @@ Java_com_qqmusic_car_spatial_EqNativeEngine_nativeConfigure(
         autoPreamp ? 1 : 0,
         loudnessEnabled ? 1 : 0,
         (double)loudnessStrength,
+        (double)trackGainDb,
         count,
         count > 0 ? specs : NULL
     );

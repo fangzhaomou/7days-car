@@ -233,6 +233,10 @@ data class EqConfig(
     val loudnessEnabled: Boolean = false,
     /** 参考等响度补偿强度（10..100%，默认 50%：约 +4.2 dB @ 95Hz 低架 + 1.3 dB @ 9.5kHz 高架）。 */
     val loudnessStrengthPercent: Int = 50,
+    /** 独立开关的曲目级固定音量均衡（ReplayGain / EBU R128，默认关闭，不改变高低音与曲内动态起伏）。 */
+    val volumeBalanceEnabled: Boolean = false,
+    /** 曲目级音量均衡目标响度（默认 -14.0 LUFS，支持 -16 / -14 / -12 LUFS）。 */
+    val volumeBalanceTargetLufs: Float = DEFAULT_VOLUME_BALANCE_TARGET_LUFS,
     /** 无线 CarPlay 媒体音频同步联动本套 EQ 与等响度补偿（导航/通话/Siri 通道永不介入）。 */
     val applyToCarPlayMedia: Boolean = true,
     /** GEQ 模式独立记录的预设标识（解决 P2-11 切换模式预设高亮错乱）。 */
@@ -275,8 +279,9 @@ data class EqConfig(
         EqMode.PARAMETRIC -> peqBands.take(MAX_BANDS).map { it.sanitized() }
     }
 
-    /** 是否有任意声学处理处于激活状态（主 EQ 开启或独立等响度补偿开启）。 */
+    /** 是否有任意声学处理处于激活状态（主 EQ 开启、独立等响度开启或独立曲目音量均衡开启）。 */
     fun isAnyProcessingActive(): Boolean {
+        if (volumeBalanceEnabled) return true
         if (loudnessEnabled && loudnessStrengthPercent > 0) return true
         if (!enabled) return false
         if (abs(preampDb) > 0.05f) return true
@@ -500,14 +505,19 @@ data class EqConfig(
         }
         val resolved = resolveForGenre(genre)
         val loudSuffix = if (loudnessEnabled) "+等响" else ""
+        val balSuffix = if (volumeBalanceEnabled) "+均衡" else ""
         val (eqLabel, active, autoApplied) = when {
             isBypassAudition -> Triple("EQ·原声对比", true, false)
             enabled && resolved.isAutoOverridden && resolved.appliedPreset != null ->
-                Triple("智能·${resolved.appliedPreset.name}$loudSuffix", true, true)
+                Triple("智能·${resolved.appliedPreset.name}$loudSuffix$balSuffix", true, true)
             enabled ->
-                Triple("EQ·${resolvePresetDisplayName()}$loudSuffix", true, false)
+                Triple("EQ·${resolvePresetDisplayName()}$loudSuffix$balSuffix", true, false)
+            loudnessEnabled && volumeBalanceEnabled ->
+                Triple("等响+音量均衡", true, false)
             loudnessEnabled ->
                 Triple("等响度 ${loudnessStrengthPercent}%", true, false)
+            volumeBalanceEnabled ->
+                Triple("音量均衡", true, false)
             else ->
                 Triple("EQ·原声", false, false)
         }
@@ -531,10 +541,12 @@ data class EqConfig(
         } else {
             resolvePresetDisplayName()
         }
+        val balSuffix = if (volumeBalanceEnabled) "+均衡" else ""
         return when {
-            enabled && loudnessEnabled -> "EQ·$eqName+等响度"
-            enabled -> "EQ·$eqName"
-            loudnessEnabled -> "ISO 226 等响度"
+            enabled && loudnessEnabled -> "EQ·$eqName+等响度$balSuffix"
+            enabled -> "EQ·$eqName$balSuffix"
+            loudnessEnabled -> "ISO 226 等响度$balSuffix"
+            volumeBalanceEnabled -> "音量均衡"
             else -> "EQ 关闭"
         }
     }
@@ -553,6 +565,9 @@ data class EqConfig(
         const val MAX_CUSTOM_PRESETS = 32
         const val MIN_PREAMP_DB = -36f
         const val MAX_PREAMP_DB = 12f
+        const val MIN_VOLUME_BALANCE_TARGET_LUFS = -18.0f
+        const val MAX_VOLUME_BALANCE_TARGET_LUFS = -10.0f
+        const val DEFAULT_VOLUME_BALANCE_TARGET_LUFS = -14.0f
         const val GEQ_STANDARD_Q = 1.41f
         const val PRESET_FLAT_ID = "flat"
         const val PRESET_CUSTOM_ID = "custom"
@@ -1717,6 +1732,11 @@ object EqConfigCodec {
         put("autoPreamp", config.autoPreamp)
         put("loudnessEnabled", config.loudnessEnabled)
         put("loudnessStrength", config.loudnessStrengthPercent.coerceIn(0, 100))
+        put("volumeBalanceEnabled", config.volumeBalanceEnabled)
+        put("volumeBalanceTargetLufs", config.volumeBalanceTargetLufs.coerceIn(
+            EqConfig.MIN_VOLUME_BALANCE_TARGET_LUFS,
+            EqConfig.MAX_VOLUME_BALANCE_TARGET_LUFS,
+        ).toDouble())
         put("applyCarPlay", config.applyToCarPlayMedia)
         put("autoGenreEnabled", config.autoGenreEnabled)
         if (config.genrePresetMap.isNotEmpty()) {
@@ -1819,6 +1839,14 @@ object EqConfigCodec {
                 autoPreamp = obj.optBoolean("autoPreamp", true),
                 loudnessEnabled = obj.optBoolean("loudnessEnabled", false),
                 loudnessStrengthPercent = obj.optInt("loudnessStrength", 50).coerceIn(0, 100),
+                volumeBalanceEnabled = obj.optBoolean("volumeBalanceEnabled", false),
+                volumeBalanceTargetLufs = obj.optDouble(
+                    "volumeBalanceTargetLufs",
+                    EqConfig.DEFAULT_VOLUME_BALANCE_TARGET_LUFS.toDouble(),
+                ).toFloat().coerceIn(
+                    EqConfig.MIN_VOLUME_BALANCE_TARGET_LUFS,
+                    EqConfig.MAX_VOLUME_BALANCE_TARGET_LUFS,
+                ),
                 applyToCarPlayMedia = obj.optBoolean("applyCarPlay", true),
                 activeGeqPresetId = geqPresetId,
                 activePeqPresetId = peqPresetId,

@@ -1,7 +1,9 @@
 package com.qqmusic.car.carplay
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Handler
 import android.os.Looper
@@ -10,6 +12,7 @@ import android.util.Base64
 import android.util.Log
 import android.view.Surface
 import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import com.qqmusic.car.CarMusicApp
 import com.qqmusic.car.carplay.audio.AudioStats
 import com.qqmusic.car.carplay.audio.CarPlayAudioStreamManager
@@ -137,6 +140,7 @@ data class EmbeddedCarPlayUiState(
     val oemCarPlayInstalled: Boolean = false,
     val oemCarPlayEnabled: Boolean? = null,
     val oemCarPlayRunning: Boolean = false,
+    val micPermissionGranted: Boolean = false,
     val btEnabled: Boolean = false,
     val bondedPhones: List<BondedPhone> = emptyList(),
     val serviceRunning: Boolean = false,
@@ -275,6 +279,7 @@ object EmbeddedCarPlayManager {
     private val recentArtworksByTransferId = LinkedHashMap<Int, CachedCarPlayArtwork>()
     private val sourceYieldCooldownUntilMs = AtomicLong(0L)
     private val iap2StartRequested = AtomicBoolean(false)
+    private val btAudioAvoidedForSession = AtomicBoolean(false)
     @Volatile
     private var iap2StartRetryJob: Job? = null
     @Volatile
@@ -346,6 +351,7 @@ object EmbeddedCarPlayManager {
                     config = savedConfig,
                     configLoaded = true,
                     userId = CarPlayShellHelper.currentUserId(),
+                    micPermissionGranted = hasMicPermission(),
                 )
             }
             if (savedConfig.enabled) {
@@ -630,6 +636,14 @@ object EmbeddedCarPlayManager {
                         )
                     }
                     if (session.videoStreamReady) {
+                        if (btAudioAvoidedForSession.compareAndSet(false, true)) {
+                            val activeMac = _state.value.connectedDeviceMac
+                            scope.launch {
+                                if (stackInitialized) {
+                                    iap2.disconnectAudioProfilesForCarPlay(activeMac.ifBlank { null })
+                                }
+                            }
+                        }
                         surfaceScope.launch {
                             if (!stackInitialized) return@launch
                             rtsp.eventChannel.syncDayNightAppearance(
@@ -646,6 +660,7 @@ object EmbeddedCarPlayManager {
                     if (session.controlConnected) {
                         _nowPlaying.update { cur -> cur.copy(connected = true) }
                     } else {
+                        btAudioAvoidedForSession.set(false)
                         resetNowPlayingOnDisconnect()
                     }
                 },
@@ -675,6 +690,16 @@ object EmbeddedCarPlayManager {
                     iap2WifiScope.launch {
                         if (stackInitialized) {
                             iap2WifiSession.onIncomingData(iapBytes)
+                        }
+                    }
+                },
+                onDisableBluetoothRequested = { devId ->
+                    btAudioAvoidedForSession.set(true)
+                    val target = devId?.takeIf { it.isNotBlank() }
+                        ?: _state.value.connectedDeviceMac.takeIf { it.isNotBlank() }
+                    scope.launch {
+                        if (stackInitialized) {
+                            iap2.disconnectAudioProfilesForCarPlay(target)
                         }
                     }
                 },
@@ -726,6 +751,30 @@ object EmbeddedCarPlayManager {
     }
 
     /**
+     * 当前是否正由本应用内嵌 CarPlay 以「零打断纯混音」策略持有导航临时焦点。
+     * 供本机音乐播放器在收到 `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` 时跳过 App 内音量压低，
+     * 同时仍确保车机系统将 `bus1_system_sound_out` 物理总线增益刷新回「导航音量」。
+     */
+    fun isOwnPureMixNaviFocusActive(): Boolean {
+        return stackInitialized && audioManager.router.isOwnPureMixNaviFocusActive()
+    }
+
+    private fun hasMicPermission(): Boolean {
+        if (!contextAttached) return false
+        return ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    /** 轻量刷新麦克风录音权限状态（供权限弹窗返回或页面恢复前台时即时更新 UI）。 */
+    fun refreshMicPermission() {
+        if (!contextAttached) return
+        val granted = hasMicPermission()
+        _state.update { cur ->
+            if (cur.micPermissionGranted == granted) cur else cur.copy(micPermissionGranted = granted)
+        }
+    }
+
+    /**
      * 刷新 MFi 3.0 硬件探针、领克原生 CarPlay 启停状态与已配对蓝牙 iPhone 列表。
      */
     fun refreshEnvironment(probeMfi: Boolean = true, onComplete: (() -> Unit)? = null) {
@@ -736,6 +785,7 @@ object EmbeddedCarPlayManager {
             val installed = CarPlayShellHelper.isOemCarPlayInstalled(appContext)
             val oemEnabled = if (installed) CarPlayShellHelper.isOemCarPlayEnabled(appContext, uid) else false
             val oemRunning = if (installed) CarPlayShellHelper.isOemCarPlayRunning(appContext) else false
+            val micGranted = hasMicPermission()
             val btOn = iap2.isBluetoothOn()
             val phones = iap2.listBondedDevices()
             val mfiInfo = if (probeMfi || _state.value.mfiInfo == null) {
@@ -760,6 +810,7 @@ object EmbeddedCarPlayManager {
                     oemCarPlayInstalled = installed,
                     oemCarPlayEnabled = oemEnabled,
                     oemCarPlayRunning = oemRunning,
+                    micPermissionGranted = micGranted,
                     btEnabled = btOn,
                     bondedPhones = phones,
                     clusterDisplayList = clusterDisplays,
@@ -841,6 +892,7 @@ object EmbeddedCarPlayManager {
                         oemCarPlayInstalled = installed,
                         oemCarPlayEnabled = oemEnabled,
                         oemCarPlayRunning = oemRunning,
+                        micPermissionGranted = hasMicPermission(),
                         btEnabled = btOn,
                         bondedPhones = phones,
                         lastError = "",

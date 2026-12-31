@@ -135,6 +135,7 @@ import com.qqmusic.car.spatial.SpatialRouteRule
 import com.qqmusic.car.spatial.SpatialRoutingMode
 import com.qqmusic.car.spatial.SpatialSchemeMode
 import com.qqmusic.car.spatial.SpatialSourceCategory
+import com.qqmusic.car.spatial.TrackVolumeBalanceState
 import com.qqmusic.car.spatial.SpatialSpeaker
 import com.qqmusic.car.spatial.VehicleProfileRegistry
 import kotlin.math.abs
@@ -201,6 +202,7 @@ fun SpatialAudioPane(
     isEqBypassAudition: Boolean,
     activeEqSampleRateHz: Int,
     activeSongGenre: SongGenreInfo?,
+    activeVolumeBalance: TrackVolumeBalanceState = TrackVolumeBalanceState(),
     capability: SpatialCapabilityReport,
     playback: PlaybackUiState,
     ui: CarUiState,
@@ -297,6 +299,7 @@ fun SpatialAudioPane(
                     isEqBypassAudition -> SpatialPalette.Amber
                     eqConfig.enabled -> SpatialPalette.Emerald
                     eqConfig.loudnessEnabled -> SpatialPalette.Amber
+                    eqConfig.volumeBalanceEnabled -> SpatialPalette.Sky
                     else -> null
                 },
                 capability = capability,
@@ -374,6 +377,7 @@ fun SpatialAudioPane(
                         isBypassAudition = isEqBypassAudition,
                         activeSampleRateHz = activeEqSampleRateHz,
                         activeSongGenre = activeSongGenre,
+                        activeVolumeBalance = activeVolumeBalance,
                         currentSongTitle = playback.currentSong?.title.orEmpty(),
                         compactMode = isCompactPane,
                         inQuickSheet = false,

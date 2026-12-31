@@ -23,6 +23,14 @@ data class Song(
     val hasFlac: Boolean = false,
     val hasFileMeta: Boolean = false,
     val genreCode: Int = 0,
+    /** QQ 音乐官方预计算的整曲响度增益（基于 -18 LUFS 基准，单位 dB），用于曲目级固定音量均衡。 */
+    val volumeGainDb: Float = 0f,
+    /** QQ 音乐官方预计算的整曲归一化峰值（0.0..1.0+），用于严格峰值防削顶。 */
+    val volumePeak: Float = 0f,
+    /** QQ 音乐官方预计算的整曲响度动态范围（LRA，单位 LU）。 */
+    val volumeLra: Float = 0f,
+    /** 是否携带有效的官方响度元数据（过滤全 0 占位）。 */
+    val hasVolumeMeta: Boolean = false,
     /** 自定义封面 URI（用于无线 CarPlay 专辑封面本地缓存等非 QQ 音乐 CDN 音源，空字符串时走默认 albumMid CDN）。 */
     val customCoverUrl: String = "",
 ) {

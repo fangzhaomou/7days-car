@@ -49,7 +49,7 @@ void qqcar_eq_reset(QqCarEqEngine* eng);
 void qqcar_eq_destroy(QqCarEqEngine* eng);
 
 /**
- * 更新全部 EQ 频段、前级增益与独立 ISO 226 参考等响度开关/强度。
+ * 更新全部 EQ 频段、前级增益、独立 ISO 226 参考等响度开关/强度与曲目级固定音量均衡增益（trackGainDb）。
  * 内部通过双状态银行 20ms 余弦交叉淡化完成无瞬态切换；淡化期内连续调参自动排队合并至最新目标。
  */
 void qqcar_eq_configure(
@@ -59,6 +59,7 @@ void qqcar_eq_configure(
     int autoPreamp,
     int loudnessEnabled,
     double loudnessStrength,
+    double trackGainDb,
     int bandCount,
     const QqCarEqBandSpec* bands
 );

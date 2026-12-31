@@ -24,6 +24,7 @@ class EqNativeEngine private constructor(
 
     private var lastAppliedConfig: EqConfig? = null
     private var lastAppliedBypassAudition: Boolean = false
+    private var lastAppliedTrackGainDb: Float = Float.NaN
     private var cachedFullyBypassed: Boolean = true
     private var cachedEffectivePreampDb: Float = 0f
     private var cachedAutoCompDb: Float = 0f
@@ -34,9 +35,9 @@ class EqNativeEngine private constructor(
     val autoCompDb: Float
         get() = cachedAutoCompDb
 
-    fun syncConfig(config: EqConfig, bypassAudition: Boolean = false) {
+    fun syncConfig(config: EqConfig, bypassAudition: Boolean = false, trackGainDb: Float = 0f) {
         nativeLock.withLock {
-            syncConfigLocked(config, bypassAudition)
+            syncConfigLocked(config, bypassAudition, trackGainDb)
         }
     }
 
@@ -48,10 +49,11 @@ class EqNativeEngine private constructor(
         position: Int,
         lengthBytes: Int,
         format: StftSpatialEngine.InputPcmFormat,
+        trackGainDb: Float = 0f,
     ): Int = nativeLock.withLock {
         val h = handle
         if (h == 0L || lengthBytes <= 0) return@withLock 0
-        syncConfigLocked(config, bypassAudition)
+        syncConfigLocked(config, bypassAudition, trackGainDb)
         if (cachedFullyBypassed) return@withLock 0
         val processed = nativeProcessDirectInPlace(
             handle = h,
@@ -72,10 +74,11 @@ class EqNativeEngine private constructor(
         dstScratch: ByteArray,
         lengthBytes: Int,
         format: StftSpatialEngine.InputPcmFormat = StftSpatialEngine.InputPcmFormat.PCM_16,
+        trackGainDb: Float = 0f,
     ): Boolean = nativeLock.withLock {
         val h = handle
         if (h == 0L || lengthBytes <= 0) return@withLock false
-        syncConfigLocked(config, bypassAudition)
+        syncConfigLocked(config, bypassAudition, trackGainDb)
         if (cachedFullyBypassed) return@withLock false
         System.arraycopy(srcBytes, 0, dstScratch, 0, lengthBytes)
         nativeProcessByteArrayInPlace(
@@ -90,16 +93,23 @@ class EqNativeEngine private constructor(
     }
 
     /** 零分配遍历填充 JNI 基本类型数组（避免在音频线程创建 EqBand / List 对象）。 */
-    private fun syncConfigLocked(config: EqConfig, bypassAudition: Boolean) {
+    private fun syncConfigLocked(config: EqConfig, bypassAudition: Boolean, trackGainDb: Float) {
         val h = handle
         if (h == 0L) return
-        if (lastAppliedConfig === config && lastAppliedBypassAudition == bypassAudition) return
-        if (lastAppliedConfig == config && lastAppliedBypassAudition == bypassAudition) {
+        val safeTrackGain = if (!bypassAudition && trackGainDb.isFinite()) {
+            trackGainDb.coerceIn(-24f, 12f)
+        } else {
+            0f
+        }
+        val sameTrackGain = kotlin.math.abs(lastAppliedTrackGainDb - safeTrackGain) < 1e-4f
+        if (lastAppliedConfig === config && lastAppliedBypassAudition == bypassAudition && sameTrackGain) return
+        if (lastAppliedConfig == config && lastAppliedBypassAudition == bypassAudition && sameTrackGain) {
             lastAppliedConfig = config
             return
         }
         lastAppliedConfig = config
         lastAppliedBypassAudition = bypassAudition
+        lastAppliedTrackGainDb = safeTrackGain
 
         val effectiveEqOn = !bypassAudition && config.enabled
         val effectiveLoudnessOn = !bypassAudition && config.loudnessEnabled && config.loudnessStrengthPercent > 0
@@ -142,6 +152,7 @@ class EqNativeEngine private constructor(
             autoPreamp = config.autoPreamp,
             loudnessEnabled = effectiveLoudnessOn,
             loudnessStrength = (config.loudnessStrengthPercent / 100f).coerceIn(0f, 1f),
+            trackGainDb = safeTrackGain,
             bandCount = count,
             bandEnabledArr = enabledArr,
             bandTypeArr = typeArr,
@@ -178,6 +189,7 @@ class EqNativeEngine private constructor(
                 handle = 0L
                 cachedFullyBypassed = true
                 lastAppliedConfig = null
+                lastAppliedTrackGainDb = Float.NaN
                 nativeDestroy(h)
             }
         }
@@ -217,6 +229,7 @@ class EqNativeEngine private constructor(
             autoPreamp: Boolean,
             loudnessEnabled: Boolean,
             loudnessStrength: Float,
+            trackGainDb: Float,
             bandCount: Int,
             bandEnabledArr: IntArray,
             bandTypeArr: IntArray,

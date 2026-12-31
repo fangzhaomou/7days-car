@@ -3278,6 +3278,16 @@ class QqMusicRepository(
                     fileObj.has("size_128mp3")
                 )
 
+            val volumeObj = obj.optJSONObject("volume")
+            val rawVolGain = volumeObj?.optDouble("gain", Double.NaN)?.toFloat() ?: Float.NaN
+            val rawVolPeak = volumeObj?.optDouble("peak", Double.NaN)?.toFloat() ?: Float.NaN
+            val rawVolLra = volumeObj?.optDouble("lra", 0.0)?.toFloat()?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+            val hasVolumeMeta = rawVolGain.isFinite() &&
+                rawVolPeak.isFinite() &&
+                rawVolPeak > 0.001f &&
+                rawVolGain in -30f..24f &&
+                (kotlin.math.abs(rawVolGain) > 0.001f || rawVolLra > 0.001f)
+
             out += Song(
                 mid = mid,
                 mediaMid = mediaMid,
@@ -3298,6 +3308,10 @@ class QqMusicRepository(
                 hasFlac = sizeFlac > 0L,
                 hasFileMeta = hasFileMeta,
                 genreCode = obj.optInt("genre", 0),
+                volumeGainDb = if (hasVolumeMeta) rawVolGain else 0f,
+                volumePeak = if (hasVolumeMeta) rawVolPeak else 0f,
+                volumeLra = if (hasVolumeMeta) rawVolLra else 0f,
+                hasVolumeMeta = hasVolumeMeta,
             )
         }
         return out

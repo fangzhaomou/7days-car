@@ -14,6 +14,7 @@ import java.nio.ByteOrder
 private data class EqRuntimeSnapshot(
     val config: EqConfig,
     val bypassAudition: Boolean,
+    val trackGainDb: Float = 0f,
 )
 
 /**
@@ -64,10 +65,22 @@ class CarEqAudioProcessor(
     var lastEffectivePreampDb: Float = 0f
         private set
 
-    fun updateConfig(config: EqConfig, bypassAudition: Boolean = snapshot.bypassAudition) {
+    fun updateConfig(
+        config: EqConfig,
+        bypassAudition: Boolean = snapshot.bypassAudition,
+        trackGainDb: Float = snapshot.trackGainDb,
+    ) {
+        val safeTrackGain = if (trackGainDb.isFinite()) trackGainDb.coerceIn(-24f, 12f) else 0f
         val cur = snapshot
-        if (cur.config == config && cur.bypassAudition == bypassAudition) return
-        snapshot = EqRuntimeSnapshot(config = config, bypassAudition = bypassAudition)
+        if (cur.config == config &&
+            cur.bypassAudition == bypassAudition &&
+            kotlin.math.abs(cur.trackGainDb - safeTrackGain) < 1e-4f
+        ) return
+        snapshot = EqRuntimeSnapshot(
+            config = config,
+            bypassAudition = bypassAudition,
+            trackGainDb = safeTrackGain,
+        )
     }
 
     fun setBypassAudition(enabled: Boolean) {
@@ -78,6 +91,7 @@ class CarEqAudioProcessor(
 
     internal fun currentConfig(): EqConfig = snapshot.config
     internal fun currentBypassAudition(): Boolean = snapshot.bypassAudition
+    internal fun currentTrackGainDb(): Float = snapshot.trackGainDb
 
     internal fun reportRuntimeTelemetry(sampleRateHz: Int, effectivePreampDb: Float) {
         if (sampleRateHz in 8000..384_000 && activeSampleRateHz != sampleRateHz) {
@@ -121,6 +135,7 @@ class CarEqAudioProcessor(
             position = 0,
             lengthBytes = remaining,
             format = pcmFmt,
+            trackGainDb = snap.trackGainDb,
         )
         lastEffectivePreampDb = eng.effectivePreampDb
     }
@@ -139,7 +154,7 @@ class CarEqAudioProcessor(
         activeEngine = eng
         if (eng != null) {
             val snap = snapshot
-            eng.syncConfig(snap.config, snap.bypassAudition)
+            eng.syncConfig(snap.config, snap.bypassAudition, snap.trackGainDb)
             eng.reset()
             if (!frontEqTakeover) {
                 reportRuntimeTelemetry(fmt.sampleRate, eng.effectivePreampDb)
@@ -235,7 +250,11 @@ internal class EqAwareAudioSink(
             val eng = eqProcessor.acquireEngine(inputFormat.sampleRate, inputFormat.channelCount)
             frontEngine = eng
             if (eng != null) {
-                eng.syncConfig(eqProcessor.currentConfig(), eqProcessor.currentBypassAudition())
+                eng.syncConfig(
+                    eqProcessor.currentConfig(),
+                    eqProcessor.currentBypassAudition(),
+                    eqProcessor.currentTrackGainDb(),
+                )
                 eng.reset()
                 eqProcessor.reportRuntimeTelemetry(inputFormat.sampleRate, eng.effectivePreampDb)
             }
@@ -275,7 +294,8 @@ internal class EqAwareAudioSink(
             // 同步配置并在完全旁路时零拷贝直接透传原始高解析 buffer
             val cfg = eqProcessor.currentConfig()
             val bypass = eqProcessor.currentBypassAudition()
-            eng.syncConfig(cfg, bypass)
+            val trackGain = eqProcessor.currentTrackGainDb()
+            eng.syncConfig(cfg, bypass, trackGain)
             eqProcessor.reportRuntimeTelemetry(frontSampleRate, eng.effectivePreampDb)
             if (eng.isFullyBypassed()) {
                 return delegate.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
@@ -298,6 +318,7 @@ internal class EqAwareAudioSink(
                 position = 0,
                 lengthBytes = remaining,
                 format = pcmFmt,
+                trackGainDb = trackGain,
             )
             eqProcessor.reportRuntimeTelemetry(frontSampleRate, eng.effectivePreampDb)
             stagedSourceRef = buffer
@@ -322,7 +343,11 @@ internal class EqAwareAudioSink(
         clearStagedState()
         if (frontEqActive) {
             frontEngine?.let { eng ->
-                eng.syncConfig(eqProcessor.currentConfig(), eqProcessor.currentBypassAudition())
+                eng.syncConfig(
+                    eqProcessor.currentConfig(),
+                    eqProcessor.currentBypassAudition(),
+                    eqProcessor.currentTrackGainDb(),
+                )
                 eng.reset()
                 eqProcessor.reportRuntimeTelemetry(frontSampleRate, eng.effectivePreampDb)
             }

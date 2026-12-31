@@ -75,6 +75,7 @@ class CarPlayRtspServer(
     private val onEventChannelConnected: () -> Unit = {},
     private val onSessionRecordStarted: () -> Unit = {},
     private val onIncomingIapMessage: (ByteArray) -> Unit = {},
+    private val onDisableBluetoothRequested: (targetMac: String?) -> Unit = {},
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -665,7 +666,16 @@ class CarPlayRtspServer(
                             "unduckAudio" -> {
                                 val dur = cmdParams?.get("durationMs")
                                 log("[Audio] 收到 iPhone unduckAudio (dur=${dur}ms)")
-                                audioManager.router.onStreamIdle()
+                                audioManager.onPeerUnduckAudio()
+                            }
+                            "disableBluetooth" -> {
+                                val devId = (cmdParams?.get("deviceID") as? String)
+                                    ?: (cmdDict?.get("deviceID") as? String)
+                                log(
+                                    "[RTSP] 收到 iPhone disableBluetooth (deviceID=${devId ?: "当前设备"})，" +
+                                        "准备断开该设备经典蓝牙 HFP/A2DP 音频链路以释放通话与麦克风",
+                                )
+                                onDisableBluetoothRequested(devId)
                             }
                             "iAPSendMessage" -> {
                                 val iapBytes = (cmdParams?.get("data") as? ByteArray)

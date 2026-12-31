@@ -30,6 +30,12 @@ internal object SongJsonCodec {
         if (s.hasFlac) put("hf", true)
         if (s.hasFileMeta) put("fm", true)
         if (s.genreCode != 0) put("g", s.genreCode)
+        if (s.hasVolumeMeta) {
+            put("vm", true)
+            put("vg", s.volumeGainDb.toDouble())
+            put("vp", s.volumePeak.toDouble())
+            if (s.volumeLra > 0f) put("vl", s.volumeLra.toDouble())
+        }
     }
 
     fun decode(o: JSONObject?): Song? {
@@ -56,6 +62,10 @@ internal object SongJsonCodec {
             hasFlac = o.optBoolean("hf", false),
             hasFileMeta = o.optBoolean("fm", false),
             genreCode = o.optInt("g", 0),
+            volumeGainDb = o.optDouble("vg", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f,
+            volumePeak = o.optDouble("vp", 0.0).toFloat().takeIf { it.isFinite() && it >= 0f } ?: 0f,
+            volumeLra = o.optDouble("vl", 0.0).toFloat().takeIf { it.isFinite() && it >= 0f } ?: 0f,
+            hasVolumeMeta = o.optBoolean("vm", false),
         )
     }
 

@@ -8,6 +8,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 
 /**
  * 领克 08 (SE1000 DX11) 实车验证的 CarPlay 导航/提示音输出总线路由预设：
@@ -108,14 +110,53 @@ data class OutputBusSummary(
     val type: Int,
 )
 
+enum class StreamFocusCategory {
+    MEDIA,
+    NAVIGATION,
+    VOICE,
+}
+
 class CarPlayAudioRouter(
     context: Context,
     private val log: (String) -> Unit,
 ) {
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private var activeNaviFocusRequest: AudioFocusRequest? = null
-    private var activeMediaFocusRequest: AudioFocusRequest? = null
+    private val focusHandler = Handler(Looper.getMainLooper())
     private val focusLock = Any()
+
+    private var activeMediaFocusRequest: AudioFocusRequest? = null
+
+    private var activeNaviFocusRequest: AudioFocusRequest? = null
+    private var activeNaviUsage: Int = -1
+    private var activeNaviPureMixPolicy: Boolean = false
+    private var naviFocusVersion: Long = 0L
+    private var pendingNaviReleaseRunnable: Runnable? = null
+
+    private var activeVoiceFocusRequest: AudioFocusRequest? = null
+    private var activeVoiceUsage: Int = -1
+
+    /**
+     * 无锁只读快照，供本应用播放引擎在主线程 `OnAudioFocusChangeListener(CAN_DUCK)` 瞬间判别：
+     * 当处于「零打断纯混音」导航播报期间（含同步申请焦点瞬间与 600ms 延迟释放窗口），本机音乐跳过压低保持原声，
+     * 同时仍确保车机系统将 `bus1_system_sound_out` 物理增益刷新回「导航音量组」。
+     */
+    @Volatile
+    private var ownPureMixNaviAcquiring: Boolean = false
+
+    @Volatile
+    private var ownPureMixNaviHeld: Boolean = false
+
+    @Volatile
+    private var naviFocusHeldSnapshot: Boolean = false
+
+    @Volatile
+    private var voiceFocusHeldSnapshot: Boolean = false
+
+    fun isOwnPureMixNaviFocusActive(): Boolean = ownPureMixNaviAcquiring || ownPureMixNaviHeld
+
+    fun isNaviFocusHeld(): Boolean = naviFocusHeldSnapshot
+
+    fun isVoiceFocusHeld(): Boolean = voiceFocusHeldSnapshot
 
     fun listOutputBuses(): List<OutputBusSummary> {
         return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -138,16 +179,17 @@ class CarPlayAudioRouter(
         audioType: String,
         config: AudioRoutingConfig,
         routeAsNaviHeadrest: Boolean = false,
+        routeAsVoiceCall: Boolean = false,
     ): AudioAttributes {
         val (usage, content) = when {
-            routeAsNaviHeadrest || streamType == 101 || audioType.equals("alert", ignoreCase = true) -> {
-                config.naviRoute.audioUsage to config.naviRoute.contentType
-            }
-            audioType.equals("telephony", ignoreCase = true) -> {
+            routeAsVoiceCall || audioType.equals("telephony", ignoreCase = true) -> {
                 AudioAttributes.USAGE_VOICE_COMMUNICATION to AudioAttributes.CONTENT_TYPE_SPEECH
             }
             audioType.equals("speechRecognition", ignoreCase = true) -> {
                 AudioAttributes.USAGE_ASSISTANT to AudioAttributes.CONTENT_TYPE_SPEECH
+            }
+            routeAsNaviHeadrest || streamType == 101 || audioType.equals("alert", ignoreCase = true) -> {
+                config.naviRoute.audioUsage to config.naviRoute.contentType
             }
             else -> {
                 AudioAttributes.USAGE_MEDIA to AudioAttributes.CONTENT_TYPE_MUSIC
@@ -164,12 +206,14 @@ class CarPlayAudioRouter(
         audioType: String,
         config: AudioRoutingConfig,
         routeAsNaviHeadrest: Boolean = false,
+        routeAsVoiceCall: Boolean = false,
     ): String? {
         return when {
+            routeAsVoiceCall ||
+                audioType.equals("telephony", ignoreCase = true) ||
+                audioType.equals("speechRecognition", ignoreCase = true) -> "bus1_system_sound_out"
             routeAsNaviHeadrest || streamType == 101 || audioType.equals("alert", ignoreCase = true) ->
                 config.naviRoute.targetBusAddress
-            audioType.equals("telephony", ignoreCase = true) ||
-                audioType.equals("speechRecognition", ignoreCase = true) -> "bus1_system_sound_out"
             else -> "bus0_media_out"
         }
     }
@@ -181,8 +225,9 @@ class CarPlayAudioRouter(
         channels: Int,
         config: AudioRoutingConfig,
         routeAsNaviHeadrest: Boolean = false,
+        routeAsVoiceCall: Boolean = false,
     ): Pair<AudioTrack, String> {
-        val attrs = buildAudioAttributes(streamType, audioType, config, routeAsNaviHeadrest)
+        val attrs = buildAudioAttributes(streamType, audioType, config, routeAsNaviHeadrest, routeAsVoiceCall)
         val chMask = if (channels <= 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val format = AudioFormat.Builder()
             .setSampleRate(sampleRate)
@@ -203,8 +248,9 @@ class CarPlayAudioRouter(
             builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
         val track = builder.build()
+        runCatching { track.setVolume(AudioTrack.getMaxVolume()) }
 
-        val targetBusAddr = resolvePreferredBusAddress(streamType, audioType, config, routeAsNaviHeadrest)
+        val targetBusAddr = resolvePreferredBusAddress(streamType, audioType, config, routeAsNaviHeadrest, routeAsVoiceCall)
         var boundDesc = "usage=${attrs.usage}"
         if (targetBusAddr != null) {
             val dev = findBusDevice(targetBusAddr)
@@ -258,18 +304,19 @@ class CarPlayAudioRouter(
         audioType: String,
         config: AudioRoutingConfig,
         routeAsNaviHeadrest: Boolean = false,
+        routeAsVoiceCall: Boolean = false,
     ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val routedDev = runCatching { track.routedDevice }.getOrNull() ?: return null
         val routedAddr = routedDev.address.orEmpty()
         val actualLabel = "${routedAddr.ifBlank { routedDev.productName }}(id=${routedDev.id})"
-        val targetBusAddr = resolvePreferredBusAddress(streamType, audioType, config, routeAsNaviHeadrest)
+        val targetBusAddr = resolvePreferredBusAddress(streamType, audioType, config, routeAsNaviHeadrest, routeAsVoiceCall)
             ?: return actualLabel
         val targetDev = findBusDevice(targetBusAddr) ?: return actualLabel
         if (routedDev.id == targetDev.id || routedAddr.equals(targetBusAddr, ignoreCase = true)) {
             return actualLabel
         }
-        val attrs = buildAudioAttributes(streamType, audioType, config, routeAsNaviHeadrest)
+        val attrs = buildAudioAttributes(streamType, audioType, config, routeAsNaviHeadrest, routeAsVoiceCall)
         if (!shouldBindPreferredDevice(
                 routedBusAddress = routedAddr,
                 targetBusAddress = targetBusAddr,
@@ -349,40 +396,199 @@ class CarPlayAudioRouter(
         audioType: String,
         config: AudioRoutingConfig,
         routeAsNaviHeadrest: Boolean = false,
+        routeAsVoiceCall: Boolean = false,
         onMediaFocusLost: () -> Unit = {},
     ) {
-        val isNavi = routeAsNaviHeadrest || streamType == 101 || audioType.equals("alert", ignoreCase = true)
-        val isVoice = audioType.equals("telephony", ignoreCase = true) ||
-            audioType.equals("speechRecognition", ignoreCase = true)
-        if (isNavi && config.musicPolicy == MusicCoexistPolicy.PURE_MIX_NO_DUCK) {
-            return
-        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val isMedia = !isNavi && !isVoice
-        if (isMedia) {
-            // 领克 08 (Flyme Auto / EcarxAudioPolicyManager) 要求媒体总线必须持有 USAGE_MEDIA + AUDIOFOCUS_GAIN 才会开闸出声
-            acquireMediaFocus(streamType, audioType, config, onMediaFocusLost)
-            return
+        when (resolveStreamFocusCategory(streamType, audioType, routeAsNaviHeadrest, routeAsVoiceCall)) {
+            StreamFocusCategory.MEDIA -> {
+                // 领克 08 (Flyme Auto / EcarxAudioPolicyManager) 要求媒体总线必须持有 USAGE_MEDIA + AUDIOFOCUS_GAIN 才会开闸出声
+                acquireMediaFocus(streamType, audioType, config, onMediaFocusLost)
+            }
+            StreamFocusCategory.NAVIGATION -> {
+                acquireNavigationFocus(streamType, audioType, config, routeAsNaviHeadrest)
+            }
+            StreamFocusCategory.VOICE -> {
+                acquireVoiceFocus(streamType, audioType, config, routeAsVoiceCall)
+            }
         }
-        val focusGain = if (isNavi) {
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-        } else {
-            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
-        }
+    }
+
+    /**
+     * 申请独立导航/提示音临时焦点（`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`）：
+     * - 车机 `bus1_system_sound_out` 被导航、语音助手、铃声、系统提示等多个音量组共用同一物理增益；
+     * - 无论「零打断纯混音」还是「导航轻压低」，播报前都必须申请导航焦点以驱动车机将 `bus1` 物理增益切回「导航音量」；
+     * - 在「零打断纯混音」模式下，通过无锁标记 [isOwnPureMixNaviFocusActive] 协同本机 QQ 音乐跳过 App 内压低，保持原音量不断音。
+     */
+    private fun acquireNavigationFocus(
+        streamType: Int,
+        audioType: String,
+        config: AudioRoutingConfig,
+        routeAsNaviHeadrest: Boolean,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val attrs = buildAudioAttributes(
+            streamType = streamType,
+            audioType = audioType,
+            config = config,
+            routeAsNaviHeadrest = routeAsNaviHeadrest,
+            routeAsVoiceCall = false,
+        )
+        val pureMix = config.musicPolicy == MusicCoexistPolicy.PURE_MIX_NO_DUCK
         synchronized(focusLock) {
-            if (activeNaviFocusRequest != null) return
-            val attrs = buildAudioAttributes(streamType, audioType, config, routeAsNaviHeadrest)
-            val req = AudioFocusRequest.Builder(focusGain)
+            cancelPendingNaviReleaseLocked()
+            val existing = activeNaviFocusRequest
+            if (existing != null && activeNaviUsage == attrs.usage) {
+                activeNaviPureMixPolicy = pureMix
+                ownPureMixNaviHeld = pureMix
+                naviFocusHeldSnapshot = true
+                return
+            }
+            if (existing != null) {
+                runCatching { audioManager.abandonAudioFocusRequest(existing) }
+                activeNaviFocusRequest = null
+                activeNaviUsage = -1
+                activeNaviPureMixPolicy = false
+                ownPureMixNaviHeld = false
+                naviFocusHeldSnapshot = false
+            }
+
+            var createdReq: AudioFocusRequest? = null
+            val listener = AudioManager.OnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    synchronized(focusLock) {
+                        if (activeNaviFocusRequest != null && activeNaviFocusRequest === createdReq) {
+                            cancelPendingNaviReleaseLocked()
+                            activeNaviFocusRequest = null
+                            activeNaviUsage = -1
+                            activeNaviPureMixPolicy = false
+                            ownPureMixNaviHeld = false
+                            naviFocusHeldSnapshot = false
+                            naviFocusVersion++
+                            log("[Audio] 导航焦点被其他车机音源接管 (change=$change)，下句将自动重申焦点刷新导航音量")
+                        }
+                    }
+                }
+            }
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(attrs)
                 .setAcceptsDelayedFocusGain(false)
                 .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener { }
+                .setOnAudioFocusChangeListener(listener, focusHandler)
                 .build()
-            val res = runCatching { audioManager.requestAudioFocus(req) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            createdReq = req
+
+            // 在同步 Binder 调用 requestAudioFocus 前置位无锁标记，防止同进程 CAN_DUCK 抢先抵达时漏判
+            if (pureMix) ownPureMixNaviAcquiring = true
+            val res = try {
+                runCatching { audioManager.requestAudioFocus(req) }
+                    .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            } finally {
+                ownPureMixNaviAcquiring = false
+            }
             if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 activeNaviFocusRequest = req
-                log("[Audio] 已申请临时导航/语音焦点 (gain=$focusGain)")
+                activeNaviUsage = attrs.usage
+                activeNaviPureMixPolicy = pureMix
+                ownPureMixNaviHeld = pureMix
+                naviFocusHeldSnapshot = true
+                naviFocusVersion++
+                log(
+                    "[Audio] 已申请导航临时焦点 (usage=${attrs.usage}, policy=${config.musicPolicy.shortLabel}, " +
+                        "refreshBus1=true)",
+                )
+            } else {
+                log("[Audio] ⚠️ 导航临时焦点申请返回 res=$res (usage=${attrs.usage})")
             }
+        }
+    }
+
+    /**
+     * 申请独立通话/Siri 语音焦点（与导航焦点完全分槽，避免 Siri 低音量组或通话焦点残留污染后续导航播报）。
+     */
+    private fun acquireVoiceFocus(
+        streamType: Int,
+        audioType: String,
+        config: AudioRoutingConfig,
+        routeAsVoiceCall: Boolean,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val attrs = buildAudioAttributes(
+            streamType = streamType,
+            audioType = audioType,
+            config = config,
+            routeAsNaviHeadrest = false,
+            routeAsVoiceCall = routeAsVoiceCall,
+        )
+        synchronized(focusLock) {
+            // 通话或 Siri 开始时立刻清掉挂起中的延迟导航焦点，防止两路焦点重叠
+            abandonNaviFocusNowLocked(reason = "voice_preempt", quiet = true)
+            val existing = activeVoiceFocusRequest
+            if (existing != null && activeVoiceUsage == attrs.usage) {
+                voiceFocusHeldSnapshot = true
+                return
+            }
+            if (existing != null) {
+                runCatching { audioManager.abandonAudioFocusRequest(existing) }
+                activeVoiceFocusRequest = null
+                activeVoiceUsage = -1
+                voiceFocusHeldSnapshot = false
+            }
+
+            var createdReq: AudioFocusRequest? = null
+            val listener = AudioManager.OnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    synchronized(focusLock) {
+                        if (activeVoiceFocusRequest != null && activeVoiceFocusRequest === createdReq) {
+                            activeVoiceFocusRequest = null
+                            activeVoiceUsage = -1
+                            voiceFocusHeldSnapshot = false
+                            log("[Audio] 通话/语音焦点被系统接管 (change=$change)")
+                        }
+                    }
+                }
+            }
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(listener, focusHandler)
+                .build()
+            createdReq = req
+            val res = runCatching { audioManager.requestAudioFocus(req) }
+                .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                activeVoiceFocusRequest = req
+                activeVoiceUsage = attrs.usage
+                voiceFocusHeldSnapshot = true
+                log("[Audio] 已申请通话/语音独占焦点 (usage=${attrs.usage}, type=$audioType)")
+            } else {
+                log("[Audio] ⚠️ 通话/语音焦点申请返回 res=$res (usage=${attrs.usage})")
+            }
+        }
+    }
+
+    private fun cancelPendingNaviReleaseLocked() {
+        pendingNaviReleaseRunnable?.let { focusHandler.removeCallbacks(it) }
+        pendingNaviReleaseRunnable = null
+    }
+
+    private fun abandonNaviFocusNowLocked(reason: String, quiet: Boolean = false) {
+        cancelPendingNaviReleaseLocked()
+        val req = activeNaviFocusRequest ?: run {
+            ownPureMixNaviHeld = false
+            naviFocusHeldSnapshot = false
+            return
+        }
+        runCatching { audioManager.abandonAudioFocusRequest(req) }
+        activeNaviFocusRequest = null
+        activeNaviUsage = -1
+        activeNaviPureMixPolicy = false
+        ownPureMixNaviHeld = false
+        naviFocusHeldSnapshot = false
+        naviFocusVersion++
+        if (!quiet) {
+            log("[Audio] 导航播报结束，已释放导航焦点 ($reason)")
         }
     }
 
@@ -396,23 +602,95 @@ class CarPlayAudioRouter(
         }
     }
 
-    fun onStreamIdle() {
+    /**
+     * 导航/提示音流结束或静默时释放导航焦点：
+     * - `immediate = false`（默认，供单句 TEARDOWN / `unduckAudio`）：延迟 600ms 释放，
+     *   避免连续两句导航间频繁丢焦抖动，也确保异步排队的 `CAN_DUCK` 回调期间抑制标记仍有效；
+     * - `immediate = true`：立即释放（会话断开 / 静默超时 / 测试音结束）。
+     */
+    fun onNaviStreamIdle(immediate: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         synchronized(focusLock) {
-            activeNaviFocusRequest?.let { req ->
-                runCatching { audioManager.abandonAudioFocusRequest(req) }
-                activeNaviFocusRequest = null
-                log("[Audio] 播报结束，已释放临时焦点")
+            if (activeNaviFocusRequest == null) {
+                cancelPendingNaviReleaseLocked()
+                ownPureMixNaviHeld = false
+                naviFocusHeldSnapshot = false
+                return
             }
+            if (immediate) {
+                abandonNaviFocusNowLocked(reason = "immediate")
+                return
+            }
+            cancelPendingNaviReleaseLocked()
+            val expectedVersion = naviFocusVersion
+            val task = Runnable {
+                synchronized(focusLock) {
+                    if (naviFocusVersion == expectedVersion && activeNaviFocusRequest != null) {
+                        abandonNaviFocusNowLocked(reason = "deferred_${NAVI_FOCUS_RELEASE_DELAY_MS}ms")
+                    }
+                }
+            }
+            pendingNaviReleaseRunnable = task
+            focusHandler.postDelayed(task, NAVI_FOCUS_RELEASE_DELAY_MS)
         }
     }
 
+    fun onVoiceStreamIdle() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        synchronized(focusLock) {
+            val req = activeVoiceFocusRequest ?: run {
+                voiceFocusHeldSnapshot = false
+                return
+            }
+            runCatching { audioManager.abandonAudioFocusRequest(req) }
+            activeVoiceFocusRequest = null
+            activeVoiceUsage = -1
+            voiceFocusHeldSnapshot = false
+            log("[Audio] 通话/语音结束，已释放独占语音焦点")
+        }
+    }
+
+    fun onStreamIdle() {
+        onNaviStreamIdle(immediate = true)
+        onVoiceStreamIdle()
+    }
+
     fun releaseAllFocus() {
-        onStreamIdle()
+        onNaviStreamIdle(immediate = true)
+        onVoiceStreamIdle()
         onMediaStreamIdle()
     }
 
     companion object {
+        const val NAVI_FOCUS_RELEASE_DELAY_MS: Long = 600L
+
+        /**
+         * 纯函数：判定音频流归属哪一个独立焦点槽位，避免语音/Siri 与导航共用同一焦点槽位造成音量组污染。
+         */
+        fun resolveStreamFocusCategory(
+            streamType: Int,
+            audioType: String,
+            routeAsNaviHeadrest: Boolean = false,
+            routeAsVoiceCall: Boolean = false,
+        ): StreamFocusCategory {
+            if (routeAsVoiceCall ||
+                audioType.equals("telephony", ignoreCase = true) ||
+                audioType.equals("speechRecognition", ignoreCase = true)
+            ) {
+                return StreamFocusCategory.VOICE
+            }
+            if (routeAsNaviHeadrest || streamType == 101 || audioType.equals("alert", ignoreCase = true)) {
+                return StreamFocusCategory.NAVIGATION
+            }
+            return StreamFocusCategory.MEDIA
+        }
+
+        /**
+         * 纯函数：导航/提示音在所有共存策略下均需申请导航焦点以刷新车机硬件总线增益；
+         * 返回 `true` 表示需协同本机音乐跳过 App 内 Ducking（零打断纯混音）。
+         */
+        fun shouldSuppressOwnMusicDuck(musicPolicy: MusicCoexistPolicy): Boolean =
+            musicPolicy == MusicCoexistPolicy.PURE_MIX_NO_DUCK
         /**
          * 判断 `(usage, targetBusAddress)` 是否已被领克 / AAOS 车机系统 `Audio Policy Mix` 原生映射：
          * - `bus1_system_sound_out`：导航 (`USAGE_ASSISTANCE_NAVIGATION_GUIDANCE`)、通话、语音助手/Siri (`USAGE_ASSISTANT`)、闹钟等；
