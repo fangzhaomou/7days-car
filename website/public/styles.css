@@ -1226,11 +1226,11 @@ button { font: inherit; color: inherit; }
   position: absolute; top: -1px; left: -14px; width: 14px; height: 4px; border-radius: 99px;
   background: #38bdf8; box-shadow: 0 0 8px #38bdf8; opacity: 0.35;
 }
-.route-diagram.active .wire-pulse { opacity: 1; animation: wireFlow 750ms linear infinite; }
-.route-diagram.active .rn-highlight { border-color: #7dd3fc; box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.2); }
+.route-diagram.active .wire-pulse { opacity: 0.9; animation: wireFlow 1.6s linear infinite; }
+.route-diagram.active .rn-highlight { border-color: rgba(125, 211, 252, 0.42); }
 @keyframes wireFlow { from { transform: translateX(0); } to { transform: translateX(42px); } }
 
-.fact-list { margin: 0 0 18px; padding-left: 18px; font-size: 13.5px; line-height: 1.75; color: var(--text-secondary); }
+.fact-list { margin: 0; padding-left: 18px; font-size: 13.5px; line-height: 1.75; color: var(--text-secondary); }
 
 .enhance-viz { display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 14px; align-items: stretch; }
 .eq-chart-box {

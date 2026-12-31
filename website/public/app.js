@@ -189,7 +189,6 @@
   let likedSet = new Set([0]);
   let carPlayAudioSource = true;
   let progressTimer = null;
-  let headrestTimer = null;
 
   const huScreen = document.getElementById("hu-screen");
   const huDisplay = document.getElementById("hu-display");
@@ -397,31 +396,7 @@
     });
   }
 
-  /* ===== 7. 主驾头枕导航路由视觉演示（纯视觉高亮，无合成提示音） ===== */
-  function triggerHeadrestDemo() {
-    const toast = document.getElementById("headrest-toast");
-    const diagram = document.getElementById("headrest-diagram");
-    const spkHeadrest = document.getElementById("spk-headrest");
-    const labBtn = document.getElementById("lab-headrest-btn");
-    const labText = document.getElementById("lab-headrest-text");
-
-    toast?.classList.add("visible");
-    diagram?.classList.add("active");
-    spkHeadrest?.classList.add("speaking");
-    morphButtonText(labBtn, labText, "主驾头枕 bus1 独立播报中…");
-
-    if (headrestTimer) clearTimeout(headrestTimer);
-    headrestTimer = setTimeout(() => {
-      toast?.classList.remove("visible");
-      diagram?.classList.remove("active");
-      spkHeadrest?.classList.remove("speaking");
-      morphButtonText(labBtn, labText, "演示头枕路由链路");
-    }, 3200);
-  }
-
-  document.getElementById("lab-headrest-btn")?.addEventListener("click", triggerHeadrestDemo);
-
-  /* ===== 8. CarPlay 音乐增强模式切换（EQ 曲线 + 声场俯视图 + 实车微标同步） ===== */
+  /* ===== 7. CarPlay 音乐增强模式切换（EQ 曲线 + 声场俯视图 + 实车微标同步） ===== */
   const ENHANCE_PRESETS = {
     raw: {
       line: "M0 55 C60 55 120 55 180 55 C240 55 300 55 360 55",

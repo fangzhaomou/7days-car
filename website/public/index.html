@@ -8,7 +8,7 @@
   <meta name="description" content="七天（7days-car）是面向横屏多声道车机的开源 Android 融合桌面与影音客户端，集成原车地图嵌入、基于原车苹果 MFi 授权的无线 CarPlay 接收端（含主驾头枕导航分流与 64-bit EQ / SAF 7.1.2 音乐增强）及多通道安装（GPLv3）。" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/icon.png" />
-  <link rel="stylesheet" href="/styles.css?v=8" />
+  <link rel="stylesheet" href="/styles.css?v=9" />
 </head>
 <body>
   <div class="ambient-bg" aria-hidden="true">
@@ -132,12 +132,7 @@
                 <span class="ft-stat">43°C</span>
               </div>
 
-              <div class="ft-center">
-                <span class="headrest-toast" id="headrest-toast" aria-live="polite">
-                  <span class="ht-pulse"></span>
-                  <span>主驾头枕 bus1 · 前方 320 米右转上高架（音乐零中断）</span>
-                </span>
-              </div>
+              <div class="ft-center"></div>
 
               <div class="ft-right">
                 <svg class="ft-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m7 7 10 10-5 5V2l5 5L7 17"/></svg>
@@ -861,7 +856,7 @@
             </div>
 
             <!-- 信号路由流程图 -->
-            <div class="route-diagram" id="headrest-diagram">
+            <div class="route-diagram active" id="headrest-diagram">
               <div class="route-node">
                 <span class="rn-label">iPhone CarPlay</span>
                 <small>AltAudio type=101 / OPUS 48k</small>
@@ -884,10 +879,6 @@
                 <li>与 <code>bus3</code> 媒体总线物理隔离，彻底避免导航闪避导致的切音爆音</li>
                 <li>支持在设置中自由切换「主驾头枕」或「车舱导航混音」策略</li>
               </ul>
-              <button class="arc-btn arc-btn-primary arc-btn-md arc-morph" type="button" id="lab-headrest-btn">
-                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
-                <span class="arc-morph-slot"><span class="arc-morph-text" id="lab-headrest-text">演示头枕路由链路</span></span>
-              </button>
             </div>
           </article>
 
@@ -1135,6 +1126,6 @@
     </div>
   </footer>
 
-  <script src="/app.js?v=8" defer></script>
+  <script src="/app.js?v=9" defer></script>
 </body>
 </html>
