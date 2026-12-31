@@ -687,47 +687,102 @@ button { font: inherit; color: inherit; }
   border-radius: 28px;
   overflow: hidden;
   background: var(--cp-shell-bg);
-  display: grid;
-  grid-template-columns: 56px 1fr;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
   color: var(--cp-ink);
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
   transition: background-color 260ms var(--ease-standard);
 }
 
-/* CarPlay 左侧竖向 Dock */
+/* CarPlay 主内容双列 / 全屏地图切换（位于底部 Dock 上方） */
+.ios-cp-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1.32fr 0.92fr;
+  gap: 10px;
+}
+.ios-carplay[data-cp-layout="fullmap"] .ios-cp-body {
+  grid-template-columns: 1fr;
+}
+.ios-carplay[data-cp-layout="fullmap"] .ios-cp-widgets { display: none; }
+
+/* 实车 iOS 26 CarPlay 底部横向圆角胶囊 Dock */
 .ios-cp-dock {
+  height: 54px;
+  border-radius: 20px;
   background: var(--cp-dock-bg);
   backdrop-filter: blur(18px);
-  padding: 12px 6px 14px;
-  display: flex; flex-direction: column; align-items: center; justify-content: space-between;
-  border-right: 1px solid var(--cp-card-border);
+  border: 1px solid var(--cp-card-border);
+  padding: 0 14px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
 }
-.ios-cp-status { display: flex; flex-direction: column; align-items: center; gap: 3px; }
-.ios-cp-time { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--cp-ink); }
-.ios-cp-sig { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 8px; }
+.ios-cp-dock-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.ios-cp-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ios-cp-time { font-size: 13px; font-weight: 750; font-variant-numeric: tabular-nums; color: var(--cp-ink); }
+.ios-cp-sig { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 9px; }
 .ios-cp-sig i { width: 2.5px; border-radius: 1px; background: var(--cp-ink); opacity: 0.85; }
-.ios-cp-sig i:nth-child(1) { height: 3px; }
-.ios-cp-sig i:nth-child(2) { height: 5px; }
-.ios-cp-sig i:nth-child(3) { height: 7px; }
-.ios-cp-sig i:nth-child(4) { height: 8px; opacity: 0.3; }
-.ios-cp-5g { font-size: 9px; font-weight: 700; color: var(--cp-ink-sub); }
+.ios-cp-sig i:nth-child(1) { height: 3.5px; }
+.ios-cp-sig i:nth-child(2) { height: 5.5px; }
+.ios-cp-sig i:nth-child(3) { height: 7.5px; }
+.ios-cp-sig i:nth-child(4) { height: 9px; opacity: 0.3; }
+.ios-cp-5g { font-size: 10px; font-weight: 750; color: var(--cp-ink-sub); }
 
-.ios-cp-apps { display: flex; flex-direction: column; gap: 11px; }
+.ios-cp-apps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
 .ios-app {
-  width: 38px; height: 38px; border: 0; padding: 0;
-  border-radius: 11px; cursor: pointer;
+  width: 36px; height: 36px; border: 0; padding: 0;
+  border-radius: 10px; cursor: pointer;
   display: grid; place-items: center;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.18);
   transition: transform 180ms var(--ease-spring);
 }
-.ios-app:hover { transform: scale(1.07); }
-.ios-app svg { width: 20px; height: 20px; }
+.ios-app:hover { transform: scale(1.08); }
+.ios-app svg { width: 19px; height: 19px; }
 .ios-app-amap { background: linear-gradient(145deg, #38bdf8, #2563eb); }
 .ios-app-music { background: linear-gradient(145deg, #fb7185, #e11d48); }
 .ios-app-phone { background: linear-gradient(145deg, #4ade80, #16a34a); }
 
+.ios-cp-dock-right {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+}
+.ios-cp-bat {
+  position: relative;
+  width: 22px; height: 11px;
+  border-radius: 3px;
+  border: 1.5px solid var(--cp-ink-sub);
+  padding: 1.5px;
+  display: flex; align-items: center;
+}
+.ios-cp-bat::after {
+  content: ""; position: absolute; right: -3.5px; top: 50%; transform: translateY(-50%);
+  width: 2px; height: 4px; border-radius: 0 1px 1px 0; background: var(--cp-ink-sub);
+}
+.ios-cp-bat i {
+  display: block; width: 78%; height: 100%; border-radius: 1px; background: #10b981;
+}
+
 .ios-cp-homebtn {
-  width: 36px; height: 36px; border: 0; border-radius: 10px;
+  width: 34px; height: 34px; border: 0; border-radius: 10px;
   background: transparent; cursor: pointer; display: grid; place-items: center;
   transition: background-color 140ms;
 }
@@ -737,20 +792,6 @@ button { font: inherit; color: inherit; }
 }
 .ios-home-glyph i { border-radius: 2px; background: var(--cp-ink); opacity: 0.85; }
 .ios-home-glyph .g-big { grid-row: 1 / 3; }
-
-/* CarPlay 主内容双列 / 全屏地图切换 */
-.ios-cp-body {
-  display: grid;
-  grid-template-columns: 1.32fr 0.92fr;
-  gap: 10px;
-  padding: 10px;
-}
-.ios-carplay[data-cp-layout="fullmap"] .ios-cp-body {
-  grid-template-columns: 1fr;
-  padding: 0;
-}
-.ios-carplay[data-cp-layout="fullmap"] .ios-cp-widgets { display: none; }
-.ios-carplay[data-cp-layout="fullmap"] .ios-cp-mapcard { border-radius: 0; border: 0; }
 
 .ios-cp-mapcard {
   position: relative;

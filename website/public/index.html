@@ -8,7 +8,7 @@
   <meta name="description" content="七天（7days-car）是面向横屏多声道车机的开源 Android 融合桌面与影音客户端，集成原车地图嵌入、基于原车苹果 MFi 授权的无线 CarPlay 接收端（含主驾头枕导航分流与 64-bit EQ / SAF 7.1.2 音乐增强）及多通道安装（GPLv3）。" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/icon.png" />
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link rel="stylesheet" href="/styles.css?v=8" />
 </head>
 <body>
   <div class="ambient-bg" aria-hidden="true">
@@ -293,38 +293,9 @@
                     </div>
                   </section>
 
-                  <!-- 右侧 2/3 真实 iOS 26 Apple CarPlay 画面（连续曲率大圆角 + 纯色底板零色差无缝融合） -->
+                  <!-- 右侧 2/3 真实 iOS 26 Apple CarPlay 画面（连续曲率大圆角 + 实车底部横向胶囊 Dock） -->
                   <section class="real-carplay-slot">
                     <div class="ios-carplay" id="ios-carplay" data-cp-layout="dash">
-                      <!-- Apple CarPlay 左侧竖向磨砂 Dock -->
-                      <div class="ios-cp-dock">
-                        <div class="ios-cp-status">
-                          <span class="ios-cp-time">15:42</span>
-                          <span class="ios-cp-sig"><i></i><i></i><i></i><i></i></span>
-                          <span class="ios-cp-5g">5G</span>
-                        </div>
-
-                        <div class="ios-cp-apps">
-                          <button class="ios-app ios-app-amap" type="button" data-cp-mode="fullmap" title="CarPlay 导航">
-                            <svg viewBox="0 0 24 24" fill="none"><path d="M12 3 4.5 20l7.5-3.6L19.5 20 12 3Z" fill="#fff"/></svg>
-                          </button>
-                          <button class="ios-app ios-app-music" type="button" data-cp-mode="dash" title="CarPlay 音乐">
-                            <svg viewBox="0 0 24 24" fill="#fff"><path d="M10 17.5a2.5 2.5 0 1 1-1.5-2.29V7.5l9-2v7.71A2.5 2.5 0 1 1 16 15.5V9.1l-6 1.33v7.07Z"/></svg>
-                          </button>
-                          <button class="ios-app ios-app-phone" type="button" data-cp-mode="dash" title="CarPlay 电话">
-                            <svg viewBox="0 0 24 24" fill="#fff"><path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2z"/></svg>
-                          </button>
-                        </div>
-
-                        <button class="ios-cp-homebtn" type="button" id="ios-cp-homebtn" title="切换 CarPlay Dashboard / 全屏地图">
-                          <span class="ios-home-glyph">
-                            <i class="g-big"></i>
-                            <i class="g-sm1"></i>
-                            <i class="g-sm2"></i>
-                          </span>
-                        </button>
-                      </div>
-
                       <!-- CarPlay 主视口（Dashboard 分屏 / 全屏导航可点击真实切换） -->
                       <div class="ios-cp-body">
                         <!-- 主导航地图区 -->
@@ -366,7 +337,7 @@
                             <polygon points="246,311 255,330 246,326 237,330" fill="#2563EB"/>
                           </svg>
 
-                          <!-- CarPlay 左上标准绿色/蓝色转向与车道卡 -->
+                          <!-- CarPlay 左上标准绿色转向与车道卡 -->
                           <div class="ios-turn-card">
                             <div class="ios-turn-top">
                               <span class="ios-turn-ico">↗</span>
@@ -442,6 +413,41 @@
                               </button>
                             </div>
                           </div>
+                        </div>
+                      </div>
+
+                      <!-- 实车 iOS 26 CarPlay 底部横向圆角胶囊 Dock（偏方 2/3 分屏真实形态） -->
+                      <div class="ios-cp-dock">
+                        <div class="ios-cp-dock-left">
+                          <button class="ios-cp-homebtn" type="button" id="ios-cp-homebtn" title="切换 CarPlay Dashboard / 全屏地图">
+                            <span class="ios-home-glyph">
+                              <i class="g-big"></i>
+                              <i class="g-sm1"></i>
+                              <i class="g-sm2"></i>
+                            </span>
+                          </button>
+
+                          <div class="ios-cp-status">
+                            <span class="ios-cp-time">15:42</span>
+                            <span class="ios-cp-sig"><i></i><i></i><i></i><i></i></span>
+                            <span class="ios-cp-5g">5G</span>
+                          </div>
+                        </div>
+
+                        <div class="ios-cp-apps">
+                          <button class="ios-app ios-app-amap" type="button" data-cp-mode="fullmap" title="CarPlay 导航">
+                            <svg viewBox="0 0 24 24" fill="none"><path d="M12 3 4.5 20l7.5-3.6L19.5 20 12 3Z" fill="#fff"/></svg>
+                          </button>
+                          <button class="ios-app ios-app-music" type="button" data-cp-mode="dash" title="CarPlay 音乐">
+                            <svg viewBox="0 0 24 24" fill="#fff"><path d="M10 17.5a2.5 2.5 0 1 1-1.5-2.29V7.5l9-2v7.71A2.5 2.5 0 1 1 16 15.5V9.1l-6 1.33v7.07Z"/></svg>
+                          </button>
+                          <button class="ios-app ios-app-phone" type="button" data-cp-mode="dash" title="CarPlay 电话">
+                            <svg viewBox="0 0 24 24" fill="#fff"><path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2z"/></svg>
+                          </button>
+                        </div>
+
+                        <div class="ios-cp-dock-right" aria-hidden="true">
+                          <span class="ios-cp-bat"><i></i></span>
                         </div>
                       </div>
                     </div>
@@ -1129,6 +1135,6 @@
     </div>
   </footer>
 
-  <script src="/app.js?v=7" defer></script>
+  <script src="/app.js?v=8" defer></script>
 </body>
 </html>
