@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.FlagSet
@@ -21,6 +22,7 @@ import com.qqmusic.car.CarMusicApp
 import com.qqmusic.car.MainActivity
 import com.qqmusic.car.carplay.EmbeddedCarPlayManager
 import com.qqmusic.car.carplay.audio.CarPlayNowPlayingState
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,7 +43,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 class CarMusicService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var carPlayBridgePlayer: CarPlayAwareForwardingPlayer? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("CarMusicService", "Uncaught coroutine exception in CarMusicService", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + serviceErrorHandler)
 
     override fun onCreate() {
         super.onCreate()

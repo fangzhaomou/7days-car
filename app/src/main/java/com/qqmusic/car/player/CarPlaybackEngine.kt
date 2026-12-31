@@ -7,6 +7,7 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.util.Log
 import android.util.LruCache
 import androidx.annotation.OptIn
 import androidx.compose.runtime.Immutable
@@ -72,6 +73,7 @@ import com.qqmusic.car.spatial.SpatialRoutingMode
 import com.qqmusic.car.spatial.SpatialSchemeMode
 import com.qqmusic.car.spatial.SpatialSourceCategory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -87,6 +89,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -194,7 +197,10 @@ class CarPlaybackEngine(
     private val repository: QqMusicRepository,
     private val sessionStore: QqSessionStore,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught coroutine exception in CarPlaybackEngine", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler)
 
     private data class PreloadedTrack(
         val songMid: String,
@@ -1968,70 +1974,90 @@ class CarPlaybackEngine(
 
             val entry = withContext(Dispatchers.IO) {
                 try {
-                    // 1+2 级：并行解析下一首播放地址与歌词
-                    val urlDeferred = async {
-                        if (existing != null && existing.requestedQualityChain == targetChain && existing.isFresh()) {
-                            Result.success(existing.playInfo)
-                        } else {
-                            repository.resolvePlayUrl(nextSong, qualityPriorityChain = targetChain)
-                        }
-                    }
-                    val lyricDeferred = async {
-                        if (existing != null && existing.lyrics.isNotEmpty()) {
-                            existing.lyrics
-                        } else {
-                            fetchLyricWithCache(nextSong.mid)
-                        }
-                    }
-                    val playInfo = urlDeferred.await().getOrNull() ?: return@withContext null
-                    var lyrics = lyricDeferred.await()
-                    val replaced = playInfo.replacedSong
-                    if (replaced != null && replaced.mid != nextSong.mid) {
-                        val durationDiff = if (nextSong.durationSec > 0 && replaced.durationSec > 0) {
-                            abs(replaced.durationSec - nextSong.durationSec)
-                        } else {
-                            0
-                        }
-                        if (lyrics.isEmpty() || durationDiff > 3) {
-                            val replacedLyrics = fetchLyricWithCache(replaced.mid)
-                            if (replacedLyrics.isNotEmpty()) {
-                                lyrics = replacedLyrics
+                    // 使用 supervisorScope + 子协程独立捕获，杜绝弱网超时等异常绕过 try/catch 击穿父 scope 导致闪退重启
+                    supervisorScope {
+                        // 1+2 级：并行解析下一首播放地址与歌词
+                        val urlDeferred = async {
+                            if (existing != null && existing.requestedQualityChain == targetChain && existing.isFresh()) {
+                                Result.success(existing.playInfo)
+                            } else {
+                                try {
+                                    repository.resolvePlayUrl(nextSong, qualityPriorityChain = targetChain)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
+                                }
                             }
                         }
+                        val lyricDeferred = async {
+                            if (existing != null && existing.lyrics.isNotEmpty()) {
+                                existing.lyrics
+                            } else {
+                                try {
+                                    fetchLyricWithCache(nextSong.mid)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    emptyList()
+                                }
+                            }
+                        }
+                        val playInfo = urlDeferred.await().getOrNull()
+                        if (playInfo == null) {
+                            lyricDeferred.cancel()
+                            return@supervisorScope null
+                        }
+                        var lyrics = lyricDeferred.await()
+                        val replaced = playInfo.replacedSong
+                        if (replaced != null && replaced.mid != nextSong.mid) {
+                            val durationDiff = if (nextSong.durationSec > 0 && replaced.durationSec > 0) {
+                                abs(replaced.durationSec - nextSong.durationSec)
+                            } else {
+                                0
+                            }
+                            if (lyrics.isEmpty() || durationDiff > 3) {
+                                val replacedLyrics = fetchLyricWithCache(replaced.mid)
+                                if (replacedLyrics.isNotEmpty()) {
+                                    lyrics = replacedLyrics
+                                }
+                            }
+                        }
+
+                        if (preloadGeneration.get() != gen || !isActive) return@supervisorScope null
+                        // 先把 1+2 级写入内存表，哪怕用户此刻立刻点下一首也能 0ms 免取票
+                        val partial = PreloadedTrack(
+                            songMid = nextSong.mid,
+                            requestedQualityChain = targetChain,
+                            playInfo = playInfo,
+                            lyrics = lyrics,
+                            resolvedAtMs = System.currentTimeMillis(),
+                            cachedBytes = existing?.cachedBytes ?: 0L,
+                            audioWarmed = false,
+                        )
+                        preloadCache[nextSong.mid] = partial
+
+                        // 3 级：通过 Media3 CacheWriter 预热音频流进 SimpleCache（按实际可播 mid 建缓存键）
+                        val cacheKey = buildCacheKey(replaced?.mid ?: nextSong.mid, playInfo.quality)
+                        var warmedBytes = warmAudioIntoCache(playInfo.url, cacheKey, gen)
+                        if (preloadGeneration.get() != gen || !isActive) return@supervisorScope null
+                        if (warmedBytes <= 0L) {
+                            warmedBytes = queryCachedBytes(cacheKey)
+                        }
+
+                        val completed = partial.copy(
+                            cachedBytes = warmedBytes,
+                            audioWarmed = warmedBytes > 0L,
+                        )
+                        if (preloadGeneration.get() != gen || !isActive) return@supervisorScope null
+                        preloadCache[nextSong.mid] = completed
+                        trimPreloadCache()
+                        completed
                     }
-
-                    if (preloadGeneration.get() != gen || !isActive) return@withContext null
-                    // 先把 1+2 级写入内存表，哪怕用户此刻立刻点下一首也能 0ms 免取票
-                    val partial = PreloadedTrack(
-                        songMid = nextSong.mid,
-                        requestedQualityChain = targetChain,
-                        playInfo = playInfo,
-                        lyrics = lyrics,
-                        resolvedAtMs = System.currentTimeMillis(),
-                        cachedBytes = existing?.cachedBytes ?: 0L,
-                        audioWarmed = false,
-                    )
-                    preloadCache[nextSong.mid] = partial
-
-                    // 3 级：通过 Media3 CacheWriter 预热音频流进 SimpleCache（按实际可播 mid 建缓存键）
-                    val cacheKey = buildCacheKey(replaced?.mid ?: nextSong.mid, playInfo.quality)
-                    var warmedBytes = warmAudioIntoCache(playInfo.url, cacheKey, gen)
-                    if (preloadGeneration.get() != gen || !isActive) return@withContext null
-                    if (warmedBytes <= 0L) {
-                        warmedBytes = queryCachedBytes(cacheKey)
-                    }
-
-                    val completed = partial.copy(
-                        cachedBytes = warmedBytes,
-                        audioWarmed = warmedBytes > 0L,
-                    )
-                    if (preloadGeneration.get() != gen || !isActive) return@withContext null
-                    preloadCache[nextSong.mid] = completed
-                    trimPreloadCache()
-                    completed
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Next track preload failed for ${nextSong.mid}: ${t.message}")
                     null
                 }
             }
@@ -2186,7 +2212,13 @@ class CarPlaybackEngine(
                     )
                 }
                 withContext(Dispatchers.IO) {
-                    repository.resolvePlayUrl(song, qualityPriorityChain = targetChain)
+                    try {
+                        repository.resolvePlayUrl(song, qualityPriorityChain = targetChain)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
                 }
             }
             if (_state.value.currentSong?.mid != song.mid) return@launch
@@ -2423,6 +2455,7 @@ class CarPlaybackEngine(
     }
 
     companion object {
+        private const val TAG = "CarPlaybackEngine"
         private const val AUDIO_CACHE_DIR_NAME = "audio_stream_cache"
         private const val PRELOAD_AUDIO_BYTES = 2L * 1024L * 1024L
         private const val PRELOAD_TTL_MS = 15L * 60L * 1000L

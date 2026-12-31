@@ -8,10 +8,12 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import android.view.FrameMetrics
 import android.view.Window
 import androidx.compose.runtime.Immutable
 import coil.imageLoader
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,7 +95,10 @@ data class AppPerfSnapshot(
 class AppPerfMonitor(context: Context) {
     private val appContext = context.applicationContext
     /** 全部磁盘/proc/Binder 采样迁至 Dispatchers.IO，绝不占用 Dispatchers.Default 计算池。 */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("AppPerfMonitor", "Uncaught coroutine exception in AppPerfMonitor", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeErrorHandler)
     private val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
     private val _state = MutableStateFlow(AppPerfSnapshot(cpuCores = cpuCores))

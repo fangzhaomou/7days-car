@@ -55,6 +55,7 @@ import com.qqmusic.car.carplay.wifi.SoftApInfo
 import com.qqmusic.car.player.CarMusicService
 import com.qqmusic.car.spatial.EqConfig
 import com.qqmusic.car.spatial.SpatialConfig
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -217,7 +218,10 @@ object EmbeddedCarPlayManager {
     private const val KEY_PEER_PREFIX = "peer_pk_"
     private const val MAX_CACHED_ARTWORKS = 4
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught coroutine exception in EmbeddedCarPlayManager", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     private val mainHandler = Handler(Looper.getMainLooper())
     /** 线程安全的日期格式化器（修复原共享 SimpleDateFormat 多线程并发崩毁问题）。 */
     private val timeFmtLocal = object : ThreadLocal<SimpleDateFormat>() {
@@ -248,6 +252,8 @@ object EmbeddedCarPlayManager {
     private var clusterKeyFrameGuardJob: Job? = null
     @Volatile
     private var lastHudLogSummary: String = ""
+    @Volatile
+    private var lastHudRgLaneLogKey: String = ""
     private val hudDesiredEpoch = AtomicLong(0L)
     private val clusterDesiredEpoch = AtomicLong(0L)
     private val clusterVhalEnabledForStream = AtomicBoolean(false)
@@ -255,7 +261,7 @@ object EmbeddedCarPlayManager {
     private var currentClusterSurface: Surface? = null
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val hudPushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val hudPushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + coroutineErrorHandler)
 
     private data class CachedCarPlayArtwork(
         val fileUri: String,
@@ -280,10 +286,10 @@ object EmbeddedCarPlayManager {
     fun latestArtworkBytes(): ByteArray? = latestArtworkBytesRef.get()
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val iap2WifiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val iap2WifiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + coroutineErrorHandler)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val mediaKeyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val mediaKeyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + coroutineErrorHandler)
 
     @Volatile
     private var contextAttached = false
@@ -311,7 +317,7 @@ object EmbeddedCarPlayManager {
     private var nightModeForCarPlay: Boolean = true
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val surfaceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val surfaceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + coroutineErrorHandler)
     private val surfaceLock = Any()
 
     @Volatile
@@ -1866,6 +1872,20 @@ object EmbeddedCarPlayManager {
 
     private fun handleIncomingRouteGuidanceUpdate(update: CarPlayRouteGuidanceUpdate) {
         if (!_state.value.config.syncNaviToHud) return
+        val hasLaneOrStructMeta = update.guidanceState != null ||
+            update.currentManeuverIndices != null ||
+            update.currentLaneGuidanceIndex != null ||
+            update.laneGuidanceTotalCount != null ||
+            update.laneGuidanceShownInApp != null
+        if (hasLaneOrStructMeta) {
+            val rgKey = "st=${update.guidanceState?.raw},man=${update.currentManeuverIndices}," +
+                "laneIdx=${update.currentLaneGuidanceIndex},laneTotal=${update.laneGuidanceTotalCount}," +
+                "laneShown=${update.laneGuidanceShownInApp},src=${update.sourceName}"
+            if (rgKey != lastHudRgLaneLogKey) {
+                lastHudRgLaneLogKey = rgKey
+                appendLog("[HUD-RG] 0x5201 $rgKey")
+            }
+        }
         val snap = naviAssembler.onRouteGuidanceUpdate(update) ?: return
         dispatchHudSnapshot(snap)
     }
@@ -1955,6 +1975,7 @@ object EmbeddedCarPlayManager {
         val clearedSnap = naviAssembler.reset()
         _hudNavi.value = CarPlayHudSnapshot()
         lastHudLogSummary = ""
+        lastHudRgLaneLogKey = ""
         _state.update { it.copy(hudNaviSummary = "", hudPushStatusText = "") }
         if (clearedSnap != null || hudBridge != null) {
             hudPushScope.launch {

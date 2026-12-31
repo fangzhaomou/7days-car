@@ -3,15 +3,24 @@ package com.qqmusic.car.data
 import android.media.MediaCodecList
 import android.util.Base64
 import com.qqmusic.car.cache.AppMemoryCacheRegistry
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Calendar
 import java.util.GregorianCalendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import javax.net.ssl.SSLException
 import kotlin.math.abs
 
 /**
@@ -27,6 +36,14 @@ class QqMusicRepository(
     /** 失效 songMid -> 已验证可播的同版本曲目缓存（避免重复探测与回切延迟）。 */
     private val replacementSongCache = ConcurrentHashMap<String, Song>()
     private val autoRefreshLock = Any()
+
+    /** 仅用于单测注入网络响应/超时模拟，生产环境恒为 null。 */
+    @Volatile
+    internal var postMusicuForTest: ((String, String, JSONObject, Boolean, Boolean) -> JSONObject)? = null
+    @Volatile
+    internal var headStatusForTest: ((String) -> Int)? = null
+    @Volatile
+    internal var dolbySupportForTest: (() -> Boolean)? = null
 
     /**
      * 线程安全只读元数据短 TTL 内存 LRU 缓存（内存换 CPU）：
@@ -237,6 +254,9 @@ class QqMusicRepository(
         useAndroid: Boolean = false,
         useSign: Boolean = true,
     ): JSONObject {
+        postMusicuForTest?.let { override ->
+            return override(module, method, param, useAndroid, useSign)
+        }
         val payload = JSONObject()
             .put("comm", buildCommJson(useAndroid = useAndroid))
             .put(
@@ -1920,16 +1940,18 @@ class QqMusicRepository(
         if (fromMusicu.isNotEmpty() || isCancelled()) return fromMusicu
 
         // 方案 2: fcg_ucc_getcdinfo_byids_cp 兜底
-        val url = "https://c.y.qq.com/qzone/fcgi-bin/fcg_ucc_getcdinfo_byids_cp.fcg" +
-            "?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=$cleanId&format=json"
-        val resp = QqHttp.get(
-            url = url,
-            cookie = currentCookie(),
-            referer = "https://y.qq.com/n/ryqq/playlist/$cleanId",
-        )
-        val cdlist = JSONObject(resp.text).optJSONArray("cdlist") ?: return emptyList()
-        val songs = cdlist.optJSONObject(0)?.optJSONArray("songlist") ?: return emptyList()
-        return parseSongArray(songs)
+        return runCatching {
+            val url = "https://c.y.qq.com/qzone/fcgi-bin/fcg_ucc_getcdinfo_byids_cp.fcg" +
+                "?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=$cleanId&format=json"
+            val resp = QqHttp.get(
+                url = url,
+                cookie = currentCookie(),
+                referer = "https://y.qq.com/n/ryqq/playlist/$cleanId",
+            )
+            val cdlist = JSONObject(resp.text).optJSONArray("cdlist") ?: return@runCatching emptyList()
+            val songs = cdlist.optJSONObject(0)?.optJSONArray("songlist") ?: return@runCatching emptyList()
+            parseSongArray(songs)
+        }.getOrDefault(emptyList())
     }
 
     // ---- 收藏 / 取消收藏至「我喜欢」（dirId = 201） ------------------------------
@@ -2024,95 +2046,126 @@ class QqMusicRepository(
         song: Song,
         qualityPriorityChain: List<AudioQuality> = sessionStore.current.qualityPriorityChain,
     ): Result<PlayUrlResult> {
-        sessionStore.ensureCredentialsLoadedBlocking()
-        val chain = qualityPriorityChain.ifEmpty { sessionStore.current.qualityPriorityChain }
-        val hasDolbyDecoder = deviceSupportsDolbyEac3()
-        val skippedDolbyNote = if (chain.firstOrNull() == AudioQuality.DOLBY && !hasDolbyDecoder) {
-            "本机无杜比 E-AC3-JOC 解码器，已按顺位自动回落"
-        } else {
-            ""
-        }
-
-        // 0) 命中已验证的同版本替换缓存：直接按最新音质顺位解析，免去再次等待原 mid 失败
-        val cachedReplacement = replacementSongCache[song.mid]
-        if (cachedReplacement != null) {
-            val cachedRes = resolveDirectPlayUrl(
-                song = cachedReplacement,
-                chain = chain,
-                hasDolbyDecoder = hasDolbyDecoder,
-                skippedDolbyNote = skippedDolbyNote,
-                allowExtraFallback = true,
-            )
-            if (cachedRes.isSuccess) {
-                return Result.success(
-                    attachReplacementMeta(
-                        play = cachedRes.getOrThrow(),
-                        original = song,
-                        replacement = cachedReplacement,
-                    )
-                )
+        return try {
+            sessionStore.ensureCredentialsLoadedBlocking()
+            val chain = qualityPriorityChain.ifEmpty { sessionStore.current.qualityPriorityChain }
+            val hasDolbyDecoder = dolbySupportForTest?.invoke() ?: deviceSupportsDolbyEac3()
+            val skippedDolbyNote = if (chain.firstOrNull() == AudioQuality.DOLBY && !hasDolbyDecoder) {
+                "本机无杜比 E-AC3-JOC 解码器，已按顺位自动回落"
+            } else {
+                ""
             }
-            replacementSongCache.remove(song.mid)
-        }
 
-        // 1) 原曲元数据补全（保留原曲歌名/歌手/专辑/时长兜底，避免失效曲 CgiGetTrackInfo 返回空字段）
-        val hydrated = hydrateSongForPlayback(song, chain)
-
-        // 2) 原曲按音质顺位直连取票（含 C400 / OGG / 默认档位与 musics.fcg?sign= 回退）
-        val directRes = resolveDirectPlayUrl(
-            song = hydrated,
-            chain = chain,
-            hasDolbyDecoder = hasDolbyDecoder,
-            skippedDolbyNote = skippedDolbyNote,
-            allowExtraFallback = true,
-        )
-        if (directRes.isSuccess) return directRes
-        var lastReason = directRes.exceptionOrNull()?.message ?: "未拿到有效 purl"
-
-        // 3) 同版本音频自动替换（对齐官方「已帮你替换同版本音频」：仅在原曲失效且已登录时触发）
-        if (sessionStore.current.isLoggedIn) {
-            val replacementRes = resolveSameVersionReplacement(
-                original = hydrated,
-                chain = chain,
-                hasDolbyDecoder = hasDolbyDecoder,
-                skippedDolbyNote = skippedDolbyNote,
-            )
-            if (replacementRes != null) {
-                return Result.success(replacementRes)
-            }
-        }
-
-        // 4) 若原曲与同版本候选均拿不到 purl，大概率是整号会话过期：带 10 分钟防抖静默续期一次再重试
-        if (sessionStore.current.isLoggedIn && lastReason.contains("purl", ignoreCase = true)) {
-            if (tryAutoRefreshSessionIfNeeded()) {
-                val retriedRes = resolveDirectPlayUrl(
-                    song = hydrated,
+            // 0) 命中已验证的同版本替换缓存：直接按最新音质顺位解析，免去再次等待原 mid 失败
+            val cachedReplacement = replacementSongCache[song.mid]
+            if (cachedReplacement != null) {
+                val cachedRes = resolveDirectPlayUrl(
+                    song = cachedReplacement,
                     chain = chain,
                     hasDolbyDecoder = hasDolbyDecoder,
                     skippedDolbyNote = skippedDolbyNote,
                     allowExtraFallback = true,
                 )
-                if (retriedRes.isSuccess) return retriedRes
-                lastReason = retriedRes.exceptionOrNull()?.message ?: lastReason
+                if (cachedRes.isSuccess) {
+                    return Result.success(
+                        attachReplacementMeta(
+                            play = cachedRes.getOrThrow(),
+                            original = song,
+                            replacement = cachedReplacement,
+                        )
+                    )
+                }
+                val cachedErr = cachedRes.exceptionOrNull()
+                if (isNetworkConnectivityError(cachedErr)) {
+                    // 临时断网/超时不应误删已验证的同版本缓存，直接快速短路返回可读错误
+                    return Result.failure(
+                        IllegalStateException(formatNetworkFailureReason(cachedErr!!), cachedErr)
+                    )
+                }
+                replacementSongCache.remove(song.mid)
+            }
 
-                val replacementAfterRefresh = resolveSameVersionReplacement(
+            // 1) 原曲元数据补全（保留原曲歌名/歌手/专辑/时长兜底，避免失效曲 CgiGetTrackInfo 返回空字段）
+            val hydrated = hydrateSongForPlayback(song, chain)
+
+            // 2) 原曲按音质顺位直连取票（含 C400 / OGG / 默认档位与 musics.fcg?sign= 回退）
+            val directRes = resolveDirectPlayUrl(
+                song = hydrated,
+                chain = chain,
+                hasDolbyDecoder = hasDolbyDecoder,
+                skippedDolbyNote = skippedDolbyNote,
+                allowExtraFallback = true,
+            )
+            if (directRes.isSuccess) return directRes
+            val directErr = directRes.exceptionOrNull()
+            if (isNetworkConnectivityError(directErr)) {
+                // 弱网超时/无网络连接：跳过同版本搜索与静默续期，避免连环超时卡死几十秒
+                return Result.failure(
+                    IllegalStateException(formatNetworkFailureReason(directErr!!), directErr)
+                )
+            }
+            var lastReason = directErr?.message ?: "未拿到有效 purl"
+
+            // 3) 同版本音频自动替换（对齐官方「已帮你替换同版本音频」：仅在原曲失效且已登录时触发）
+            if (sessionStore.current.isLoggedIn) {
+                val replacementRes = resolveSameVersionReplacement(
                     original = hydrated,
                     chain = chain,
                     hasDolbyDecoder = hasDolbyDecoder,
                     skippedDolbyNote = skippedDolbyNote,
                 )
-                if (replacementAfterRefresh != null) {
-                    return Result.success(replacementAfterRefresh)
+                if (replacementRes != null) {
+                    return Result.success(replacementRes)
                 }
             }
-        }
 
-        val hint = if (!sessionStore.current.isLoggedIn) {
-            "当前未登录，请先扫码或导入 Cookie 后再播放"
-        } else {
-            "取播失败：$lastReason（暂无可用同版本音源，可能因版权下架、需单独购专或登录已过期）"
+            // 4) 若原曲与同版本候选均拿不到 purl，大概率是整号会话过期：带 10 分钟防抖静默续期一次再重试
+            if (sessionStore.current.isLoggedIn && lastReason.contains("purl", ignoreCase = true)) {
+                if (tryAutoRefreshSessionIfNeeded()) {
+                    val retriedRes = resolveDirectPlayUrl(
+                        song = hydrated,
+                        chain = chain,
+                        hasDolbyDecoder = hasDolbyDecoder,
+                        skippedDolbyNote = skippedDolbyNote,
+                        allowExtraFallback = true,
+                    )
+                    if (retriedRes.isSuccess) return retriedRes
+                    val retryErr = retriedRes.exceptionOrNull()
+                    if (isNetworkConnectivityError(retryErr)) {
+                        return Result.failure(
+                            IllegalStateException(formatNetworkFailureReason(retryErr!!), retryErr)
+                        )
+                    }
+                    lastReason = retryErr?.message ?: lastReason
+
+                    val replacementAfterRefresh = resolveSameVersionReplacement(
+                        original = hydrated,
+                        chain = chain,
+                        hasDolbyDecoder = hasDolbyDecoder,
+                        skippedDolbyNote = skippedDolbyNote,
+                    )
+                    if (replacementAfterRefresh != null) {
+                        return Result.success(replacementAfterRefresh)
+                    }
+                }
+            }
+
+            val hint = if (!sessionStore.current.isLoggedIn) {
+                "当前未登录，请先扫码或导入 Cookie 后再播放"
+            } else {
+                "取播失败：$lastReason（暂无可用同版本音源，可能因版权下架、需单独购专或登录已过期）"
+            }
+            Result.failure(IllegalStateException(hint))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = if (isNetworkConnectivityError(t)) {
+                formatNetworkFailureReason(t)
+            } else {
+                "取播异常：${t.message ?: t.javaClass.simpleName}"
+            }
+            Result.failure(IllegalStateException(msg, t))
         }
-        return Result.failure(IllegalStateException(hint))
     }
 
     private fun hydrateSongForPlayback(song: Song, chain: List<AudioQuality>): Song {
@@ -2161,7 +2214,9 @@ class QqMusicRepository(
                     if (skippedDolbyNote.isNotBlank()) play.copy(note = skippedDolbyNote) else play
                 )
             }
-            lastReason = res.exceptionOrNull()?.message ?: lastReason
+            val err = res.exceptionOrNull()
+            if (isNetworkConnectivityError(err)) return res
+            lastReason = err?.message ?: lastReason
         }
 
         // 兜底 1：标准 M4A（C400 + media_mid，开启 musics.fcg?sign= 签名回退，覆盖仅提供 AAC/试听流的曲目）
@@ -2173,6 +2228,7 @@ class QqMusicRepository(
             allowSignedFallback = allowExtraFallback,
         )
         if (m4aRes.isSuccess) return m4aRes
+        if (isNetworkConnectivityError(m4aRes.exceptionOrNull())) return m4aRes
         lastReason = m4aRes.exceptionOrNull()?.message ?: lastReason
 
         if (allowExtraFallback) {
@@ -2190,6 +2246,7 @@ class QqMusicRepository(
                     allowSignedFallback = false,
                 )
                 if (oggRes.isSuccess) return oggRes
+                if (isNetworkConnectivityError(oggRes.exceptionOrNull())) return oggRes
             }
         }
 
@@ -2202,6 +2259,7 @@ class QqMusicRepository(
             allowSignedFallback = allowExtraFallback,
         )
         if (defaultRes.isSuccess) return defaultRes
+        if (isNetworkConnectivityError(defaultRes.exceptionOrNull())) return defaultRes
         lastReason = defaultRes.exceptionOrNull()?.message ?: lastReason
 
         return Result.failure(IllegalStateException(lastReason))
@@ -2544,13 +2602,19 @@ class QqMusicRepository(
         mediaMid: String,
         quality: AudioQuality,
     ): Result<Pair<PlayUrlResult, Int>> {
-        val effectiveMediaMid = mediaMid.ifBlank { fetchMediaMid(songMid) }
-        val fileName = "${quality.prefix}$effectiveMediaMid${quality.ext}"
-        val res = requestVkeyBestEffort(songMid, fileName, quality)
-        if (res.isFailure) return Result.failure(res.exceptionOrNull()!!)
-        val play = res.getOrThrow()
-        val head = QqHttp.headStatus(play.url)
-        return Result.success(play to head)
+        return try {
+            val effectiveMediaMid = mediaMid.ifBlank { fetchMediaMid(songMid) }
+            val fileName = "${quality.prefix}$effectiveMediaMid${quality.ext}"
+            val res = requestVkeyBestEffort(songMid, fileName, quality)
+            if (res.isFailure) return Result.failure(res.exceptionOrNull()!!)
+            val play = res.getOrThrow()
+            val head = headStatusForTest?.invoke(play.url) ?: QqHttp.headStatus(play.url)
+            Result.success(play to head)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     private fun requestVerifiedVkey(
@@ -2573,7 +2637,7 @@ class QqMusicRepository(
         // 常规 FLAC/320k/128k 在服务端返回有效 purl (result==0) 后直接放行给 ExoPlayer，切歌立省 1 个完整 CDN RTT！
         val needHeadCheck = quality.isSvip || play.note.startsWith("result=")
         if (!needHeadCheck) return Result.success(play)
-        val head = QqHttp.headStatus(play.url)
+        val head = headStatusForTest?.invoke(play.url) ?: QqHttp.headStatus(play.url)
         return if (head in 200..299 || head == 206) {
             Result.success(play)
         } else {
@@ -2603,6 +2667,7 @@ class QqMusicRepository(
                 useSign = false,
             )
             if (webRes.isSuccess) return webRes
+            if (isNetworkConnectivityError(webRes.exceptionOrNull())) return webRes
             lastErr = webRes
 
             if (sessionStore.current.isLoggedIn) {
@@ -2617,6 +2682,7 @@ class QqMusicRepository(
                     useSign = false,
                 )
                 if (androidRes.isSuccess) return androidRes
+                if (isNetworkConnectivityError(androidRes.exceptionOrNull())) return androidRes
             }
         }
 
@@ -2632,6 +2698,7 @@ class QqMusicRepository(
                 useSign = true,
             )
             if (signedWeb.isSuccess) return signedWeb
+            if (isNetworkConnectivityError(signedWeb.exceptionOrNull())) return signedWeb
             if (sessionStore.current.isLoggedIn) {
                 val signedAndroid = requestVkeyOnce(
                     songMid = songMid,
@@ -2644,6 +2711,7 @@ class QqMusicRepository(
                     useSign = true,
                 )
                 if (signedAndroid.isSuccess) return signedAndroid
+                if (isNetworkConnectivityError(signedAndroid.exceptionOrNull())) return signedAndroid
             }
         }
 
@@ -2660,67 +2728,73 @@ class QqMusicRepository(
         useAndroid: Boolean,
         useSign: Boolean = false,
     ): Result<PlayUrlResult> {
-        val s = sessionStore.current
-        val param = JSONObject()
-            .put("guid", s.guid)
-            .put("songmid", JSONArray().put(songMid))
-            .put("songtype", JSONArray().put(songType))
-            .put("uin", s.uin.ifBlank { "0" })
-            .put("loginflag", 1)
-            .put("platform", "20")
-            .put("ctx", 0)
-        if (!fileName.isNullOrBlank()) {
-            param.put("filename", JSONArray().put(fileName))
-        }
-
-        val root = postMusicu(
-            module = module,
-            method = method,
-            param = param,
-            useAndroid = useAndroid,
-            useSign = useSign,
-        )
-        val req0 = root.optJSONObject("req_0")
-        val data = req0?.optJSONObject("data")
-            ?: return Result.failure(IllegalStateException("响应缺少 data"))
-        val midInfo = data.optJSONArray("midurlinfo")?.optJSONObject(0)
-            ?: return Result.failure(IllegalStateException("响应缺少 midurlinfo"))
-
-        val purl = midInfo.optString("purl").trim()
-        val resultCode = midInfo.optInt("result", 0)
-        if (purl.isBlank() || purl.contains("RS02", ignoreCase = true)) {
-            return Result.failure(IllegalStateException("purl 为空或受限 (result=$resultCode)"))
-        }
-
-        val sipList = data.optJSONArray("sip")
-        var host = "https://aqqmusic.tc.qq.com/"
-        if (sipList != null) {
-            val candidates = (0 until sipList.length())
-                .mapNotNull { sipList.optString(it).takeIf { u -> u.isNotBlank() } }
-            val chosen = candidates.firstOrNull { it.startsWith("https://") }
-                ?: candidates.firstOrNull()
-            if (!chosen.isNullOrBlank()) {
-                host = normalizeHttps(chosen)
+        return try {
+            val s = sessionStore.current
+            val param = JSONObject()
+                .put("guid", s.guid)
+                .put("songmid", JSONArray().put(songMid))
+                .put("songtype", JSONArray().put(songType))
+                .put("uin", s.uin.ifBlank { "0" })
+                .put("loginflag", 1)
+                .put("platform", "20")
+                .put("ctx", 0)
+            if (!fileName.isNullOrBlank()) {
+                param.put("filename", JSONArray().put(fileName))
             }
-        }
-        val finalUrl = if (purl.startsWith("http://") || purl.startsWith("https://")) {
-            normalizeHttps(purl)
-        } else {
-            host.trimEnd('/') + "/" + purl.trimStart('/')
-        }
 
-        val resolvedFile = midInfo.optString("filename").ifBlank { fileName ?: "" }
-        val actualQuality = AudioQuality.entries.firstOrNull {
-            resolvedFile.startsWith(it.prefix, ignoreCase = true)
-        } ?: quality
-        return Result.success(
-            PlayUrlResult(
-                url = finalUrl,
-                quality = actualQuality,
-                fileName = resolvedFile,
-                note = if (resultCode != 0) "result=$resultCode" else "",
+            val root = postMusicu(
+                module = module,
+                method = method,
+                param = param,
+                useAndroid = useAndroid,
+                useSign = useSign,
             )
-        )
+            val req0 = root.optJSONObject("req_0")
+            val data = req0?.optJSONObject("data")
+                ?: return Result.failure(IllegalStateException("响应缺少 data"))
+            val midInfo = data.optJSONArray("midurlinfo")?.optJSONObject(0)
+                ?: return Result.failure(IllegalStateException("响应缺少 midurlinfo"))
+
+            val purl = midInfo.optString("purl").trim()
+            val resultCode = midInfo.optInt("result", 0)
+            if (purl.isBlank() || purl.contains("RS02", ignoreCase = true)) {
+                return Result.failure(IllegalStateException("purl 为空或受限 (result=$resultCode)"))
+            }
+
+            val sipList = data.optJSONArray("sip")
+            var host = "https://aqqmusic.tc.qq.com/"
+            if (sipList != null) {
+                val candidates = (0 until sipList.length())
+                    .mapNotNull { sipList.optString(it).takeIf { u -> u.isNotBlank() } }
+                val chosen = candidates.firstOrNull { it.startsWith("https://") }
+                    ?: candidates.firstOrNull()
+                if (!chosen.isNullOrBlank()) {
+                    host = normalizeHttps(chosen)
+                }
+            }
+            val finalUrl = if (purl.startsWith("http://") || purl.startsWith("https://")) {
+                normalizeHttps(purl)
+            } else {
+                host.trimEnd('/') + "/" + purl.trimStart('/')
+            }
+
+            val resolvedFile = midInfo.optString("filename").ifBlank { fileName ?: "" }
+            val actualQuality = AudioQuality.entries.firstOrNull {
+                resolvedFile.startsWith(it.prefix, ignoreCase = true)
+            } ?: quality
+            Result.success(
+                PlayUrlResult(
+                    url = finalUrl,
+                    quality = actualQuality,
+                    fileName = resolvedFile,
+                    note = if (resultCode != 0) "result=$resultCode" else "",
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     // ---- 逐行歌词与译文 --------------------------------------------------------
@@ -3335,5 +3409,62 @@ class QqMusicRepository(
 
         /** 检测本机是否具备杜比 E-AC3 / E-AC3-JOC (D004) 解码器。 */
         fun deviceSupportsDolbyEac3(): Boolean = cachedDolbySupport
+
+        /** 判断异常链中是否属于弱网超时、无网或底层套接字断联错误，供取播链路快速短路降级。 */
+        internal fun isNetworkConnectivityError(throwable: Throwable?): Boolean {
+            var cur = throwable
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is SocketTimeoutException ||
+                    cur is UnknownHostException ||
+                    cur is ConnectException ||
+                    cur is NoRouteToHostException ||
+                    cur is SocketException ||
+                    cur is SSLException ||
+                    cur is InterruptedIOException
+                ) {
+                    return true
+                }
+                if (cur is IOException) {
+                    val msg = cur.message.orEmpty()
+                    if (msg.contains("timeout", ignoreCase = true) ||
+                        msg.contains("timed out", ignoreCase = true) ||
+                        msg.contains("failed to connect", ignoreCase = true) ||
+                        msg.contains("unable to resolve host", ignoreCase = true) ||
+                        msg.contains("network is unreachable", ignoreCase = true) ||
+                        msg.contains("connection reset", ignoreCase = true) ||
+                        msg.contains("connection abort", ignoreCase = true) ||
+                        msg.contains("software caused connection abort", ignoreCase = true)
+                    ) {
+                        return true
+                    }
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun formatNetworkFailureReason(throwable: Throwable): String {
+            var cur: Throwable? = throwable
+            var depth = 0
+            while (cur != null && depth < 8) {
+                when (cur) {
+                    is SocketTimeoutException, is InterruptedIOException ->
+                        return "网络请求超时，请检查车机网络连接后重试"
+                    is UnknownHostException ->
+                        return "当前网络不可用（无法解析服务器地址），请检查车机网络"
+                    is ConnectException, is NoRouteToHostException ->
+                        return "无法连接音频服务器，请检查车机网络连接"
+                    is SSLException ->
+                        return "安全连接中断，请检查车机网络或系统时间后重试"
+                    is SocketException ->
+                        return "网络连接中断，请稍后重试"
+                }
+                cur = cur.cause
+                depth++
+            }
+            return "网络异常（${throwable.message ?: throwable.javaClass.simpleName}），请稍后重试"
+        }
     }
 }

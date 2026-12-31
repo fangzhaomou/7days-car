@@ -96,20 +96,44 @@ class CarPlayNavigationStateAssembler(
         }
         val maneuverChanged = prevManeuverIndex >= 0 && currentManeuverIndex != prevManeuverIndex
 
-        // 对齐领克原厂 CpRouteGuidanceInfo.copy():
-        // 全量状态帧或已切换至下一转向路口但未再下发 laneGuidanceCurrentIndex 时，必须清除过期车道线避免错显
-        if (update.currentLaneGuidanceIndex != null) {
-            currentLaneGuidanceIndex = update.currentLaneGuidanceIndex
-        } else if (update.guidanceState != null || maneuverChanged) {
-            currentLaneGuidanceIndex = -1
-            laneGuidanceShownInApp = false
-        }
-        if (update.laneGuidanceShownInApp != null) {
-            laneGuidanceShownInApp = update.laneGuidanceShownInApp
-        } else if (update.currentLaneGuidanceIndex != null) {
-            // 新车道索引显式到达但该 App 未发 0x0012 字段时，允许按索引展示；若此前被置 false 则重置为未显式指定
-            if (laneGuidanceShownInApp == false) {
-                laneGuidanceShownInApp = null
+        // 对齐领克原厂 CpRouteGuidanceInfo.copy() 与 CpNaviApiImpl：
+        // 1) 若明确报告车道总数为 0 或在 App 中隐藏车道，立即撤下旧车道；
+        // 2) 若本次 0x5201 为结构化状态帧（含状态/动作索引/路名/来源/车道总数等），但未再携带 currentLaneGuidanceIndex，
+        //    说明同路段已驶过上一路口或当前路口无标准车道指引（例如高德未上报可变车道），立即清空旧车道防粘连；
+        // 3) 仅更新距离/ETA 的纯高频增量帧仍保留当前车道，避免闪烁。
+        val isStructuredRouteFrame = update.guidanceState != null ||
+            maneuverChanged ||
+            update.currentManeuverIndices != null ||
+            update.maneuverCount != null ||
+            update.sourceName != null ||
+            update.currentRoadName != null ||
+            update.destinationName != null ||
+            update.laneGuidanceTotalCount != null
+
+        when {
+            update.laneGuidanceTotalCount == 0 -> {
+                currentLaneGuidanceIndex = -1
+                laneGuidanceShownInApp = false
+                laneGuidances.clear()
+            }
+            update.laneGuidanceShownInApp == false -> {
+                currentLaneGuidanceIndex = -1
+                laneGuidanceShownInApp = false
+            }
+            update.currentLaneGuidanceIndex != null -> {
+                currentLaneGuidanceIndex = update.currentLaneGuidanceIndex
+                if (update.laneGuidanceShownInApp != null) {
+                    laneGuidanceShownInApp = update.laneGuidanceShownInApp
+                } else if (laneGuidanceShownInApp == false) {
+                    laneGuidanceShownInApp = null
+                }
+            }
+            isStructuredRouteFrame -> {
+                currentLaneGuidanceIndex = -1
+                laneGuidanceShownInApp = false
+            }
+            update.laneGuidanceShownInApp != null -> {
+                laneGuidanceShownInApp = update.laneGuidanceShownInApp
             }
         }
         update.sourceName?.let { sourceName = it }

@@ -15,14 +15,14 @@ enum class HudNaviCardStyle(
     NATIVE_FULL(
         storageValue = "native_full",
         naviAppType = 0,
-        shortLabel = "原生完整卡片 (0)",
-        description = "以领克原生导航模板下发（naviAppType=0），通常可完整显示转向、距离、路名、车道线与 ETA 信息",
+        shortLabel = "原生完整卡片 (0) · 推荐",
+        description = "以领克原生导航模板下发（naviAppType=0），实测支持明暗复合车道箭头、标准间距排版，且可与原车高德后台巡航红绿灯共存",
     ),
     CARPLAY_OEM(
         storageValue = "carplay_oem",
         naviAppType = 1,
         shortLabel = "CarPlay 原厂样式 (1)",
-        description = "以领克原厂 CarPlay 精简模板下发（naviAppType=1），按原厂 CarPlay 卡片样式展示方向与车道",
+        description = "以领克原厂 CarPlay 精简模板下发（naviAppType=1），实测领克 08 仪表会降级为纯白单向车道箭头并可能隐藏原车巡航红绿灯，仅作对比备选",
     ),
     ;
 

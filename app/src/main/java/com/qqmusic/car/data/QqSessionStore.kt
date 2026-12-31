@@ -2,6 +2,7 @@ package com.qqmusic.car.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -16,6 +17,7 @@ import com.qqmusic.car.spatial.SpatialRoutingMode
 import com.qqmusic.car.spatial.SpatialSchemeMode
 import com.qqmusic.car.spatial.SpatialSourceCategory
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -276,7 +278,10 @@ data class PlaybackSnapshot(
 class QqSessionStore(context: Context) {
     private val appContext = context.applicationContext
     /** 单线程串行 IO 写入协程域：严格保证 EncryptedSharedPreferences 多次写操作按提交顺序落盘，零并发乱序覆盖。 */
-    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val storeErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("QqSessionStore", "Uncaught coroutine exception in QqSessionStore", throwable)
+    }
+    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + storeErrorHandler)
     /** 极轻冷启配置（<2KB）：仅保存非敏感展示镜像、缓存上限与 1 首快显头，主线程冷启零大 JSON XML 阻塞。 */
     private val bootMetaPrefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME_BOOT_META, Context.MODE_PRIVATE)

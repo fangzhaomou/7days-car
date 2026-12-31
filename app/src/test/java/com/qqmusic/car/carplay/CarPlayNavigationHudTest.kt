@@ -693,6 +693,88 @@ class CarPlayNavigationHudTest {
         assertTrue(resetReasons.contains("iap2_link_rst"))
     }
 
+    @Test
+    fun assemblerClearsStaleLanesAcrossIntermediateJunctionsWithinSameManeuver() {
+        val assembler = CarPlayNavigationStateAssembler(nowMillisProvider = { 1_700_000_000_000L })
+
+        // 模拟同一段长直路（4.9km 进入疏港公路，maneuver #0 不变）经过多个红绿灯路口
+        assembler.onManeuverUpdate(
+            CarPlayManeuverUpdate(
+                index = 0,
+                maneuverType = 3, // STRAIGHT_AHEAD -> 109
+                afterManeuverRoadName = "进入 疏港公路",
+            ),
+        )
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(
+                index = 0,
+                lanes = listOf(
+                    CarPlayLaneInfo(0, 0, listOf(-90, 180)),      // 暗左+掉头 -> 11
+                    CarPlayLaneInfo(1, 2, listOf(0), 0),          // 亮直 -> 15
+                    CarPlayLaneInfo(2, 2, listOf(0), 0),          // 亮直 -> 15
+                    CarPlayLaneInfo(3, 0, listOf(0, 90)),         // 暗直+右 -> 4
+                ),
+            ),
+        )
+        val junction1 = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                guidanceState = CarPlayRouteGuidanceState.ROUTE_SET,
+                distanceToNextManeuverMeters = 4_900,
+                currentManeuverIndices = listOf(0),
+                currentLaneGuidanceIndex = 0,
+                laneGuidanceTotalCount = 1,
+                laneGuidanceShownInApp = true,
+                sourceName = "高德地图",
+            ),
+        )
+        assertEquals(listOf(11, 15, 15, 4), junction1!!.laneArrows)
+
+        // 纯高频距离增量更新（4.6km）：不带结构化路由字段，继续保留路口 1 车道不闪烁
+        val midDelta = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                distanceToNextManeuverMeters = 4_600,
+                distanceToNextManeuverDisplayString = "4.6",
+                distanceToNextManeuverDisplayUnit = CarPlayDistanceUnit.KM,
+            ),
+        )
+        assertEquals(listOf(11, 15, 15, 4), midDelta!!.laneArrows)
+
+        // 驶过路口 1 来到 4.4km 新路口（同 maneuver #0，结构化 0x5201 不再携带 currentLaneGuidanceIndex）：
+        // 必须立即清空旧 4 车道，绝不粘连到下一个 5 车道可变路口
+        val junction2NoLane = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                distanceToNextManeuverMeters = 4_400,
+                currentManeuverIndices = listOf(0),
+                sourceName = "高德地图",
+            ),
+        )
+        assertTrue(
+            "同 maneuver 跨路口后结构化 0x5201 省略车道索引必须立刻清空旧车道",
+            junction2NoLane!!.laneArrows.isEmpty(),
+        )
+
+        // 恢复显示后再收到 laneGuidanceTotalCount=0 -> 同样必须清空旧车道及缓存
+        val restored = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                currentLaneGuidanceIndex = 0,
+                laneGuidanceTotalCount = 1,
+                laneGuidanceShownInApp = true,
+            ),
+        )
+        assertEquals(listOf(11, 15, 15, 4), restored!!.laneArrows)
+
+        val clearedByZeroTotal = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                distanceToNextManeuverMeters = 4_300,
+                laneGuidanceTotalCount = 0,
+            ),
+        )
+        assertTrue(
+            "laneGuidanceTotalCount=0 必须清空旧车道",
+            clearedByZeroTotal!!.laneArrows.isEmpty(),
+        )
+    }
+
     /** 独立微型 Protobuf wire 解码器，用于校验 Nano Protobuf 编码输出字节与字段号 100% 匹配。 */
     private fun decodeProtoWire(bytes: ByteArray): Map<Int, List<Any>> {
         val out = LinkedHashMap<Int, MutableList<Any>>()
