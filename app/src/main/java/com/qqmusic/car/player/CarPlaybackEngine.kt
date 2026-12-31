@@ -1258,8 +1258,9 @@ class CarPlaybackEngine(
                 return
             }
 
+            val isNetworkIoError = error.errorCode in 2000..2999
             val curActiveQ = _state.value.activeQuality
-            if (curActiveQ != null && curActiveQ.isSvip) {
+            if (!isNetworkIoError && curActiveQ != null && curActiveQ.isSvip) {
                 val savedPos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val fallbackChain = nextFallbackChainAfter(curActiveQ)
                 val nextTarget = fallbackChain.firstOrNull() ?: AudioQuality.FLAC
@@ -1281,7 +1282,11 @@ class CarPlaybackEngine(
                 it.copy(
                     isPlaying = false,
                     isLoading = false,
-                    errorMessage = "播放器异常 (${error.errorCodeName})：${error.localizedMessage ?: "无法播放该音源"}",
+                    errorMessage = if (isNetworkIoError) {
+                        "音频流网络连接中断 (${error.errorCodeName})，请检查车机网络后点击重试"
+                    } else {
+                        "播放器异常 (${error.errorCodeName})：${error.localizedMessage ?: "无法播放该音源"}"
+                    },
                 )
             }
         }

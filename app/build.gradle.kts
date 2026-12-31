@@ -41,8 +41,8 @@ android {
         applicationId = "com.qqmusic.car"
         minSdk = 29
         targetSdk = 34
-        versionCode = 105
-        versionName = "2.3.4"
+        versionCode = 106
+        versionName = "2.3.5"
 
         buildConfigField(
             "String",

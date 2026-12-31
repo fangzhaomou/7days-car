@@ -20,6 +20,9 @@ object CarPlayTbtMapper {
     private const val DISTANCE_100KM = 100_000
     private const val DISTANCE_9999KM = 9_999_000
 
+    /** 领克原厂 `XSFNaviService`（`BaiduMapEventProcessor`）可变车道图标 ID (`nsdk_ic_lane_variable`)。 */
+    const val LANE_ICON_VARIABLE = 62
+
     /**
      * Apple ManeuverType (0..53) -> Pair(左行区域/英日图标, 右行区域/中国左舵图标)。
      * 严格对照领克 08 原厂 `tbt.cfg` 与 `TBTIconIdMapper.java`（中国左舵 `driverSeat == 1` 取 `.second`）。
@@ -164,7 +167,9 @@ object CarPlayTbtMapper {
             }
         }
 
-        val isRecommended = lane.status == 1 || lane.status == 2
+        val isRecommended = lane.status == 1 ||
+            lane.status == 2 ||
+            (lane.status == CarPlayLaneInfo.STATUS_UNSPECIFIED && validHighlight != null)
         if (isRecommended) {
             if (validHighlight != null) {
                 when (classifyAngle(validHighlight)) {
@@ -204,6 +209,20 @@ object CarPlayTbtMapper {
         }
         val dimKey = buildLaneKey(hasLeft, false, hasRight, false, hasFront, false, hasUturn, false)
         return LANE_ICON_TABLE[dimKey] ?: if (isRecommended) 15 else 0
+    }
+
+    /**
+     * 将一整组 `0x5204` 车道按槽位索引映射为领克仪表/HUD 车道图标 ID 列表：
+     * - 若整组无任何有效方向角度，返回空列表隐藏车道；
+     * - 若组内已有有效方向车道，但个别槽位无角度（典型如高德 CarPlay 5 车道中的可变车道），
+     *   使用领克原厂可变车道图标 [LANE_ICON_VARIABLE] (`62`) 原位占位，严格保证总车道数与左右槽位不错位、也不把整组车道误抹空。
+     */
+    fun mapLaneGroupIconIds(lanes: List<CarPlayLaneInfo>): List<Int> {
+        if (lanes.isEmpty()) return emptyList()
+        val sorted = lanes.sortedBy { it.index }
+        val raw = sorted.map { mapLaneIconId(it) }
+        if (raw.all { it < 0 }) return emptyList()
+        return raw.map { id -> if (id >= 0) id else LANE_ICON_VARIABLE }
     }
 
     private fun buildLaneKey(

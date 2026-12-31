@@ -96,19 +96,17 @@ class CarPlayNavigationStateAssembler(
         }
         val maneuverChanged = prevManeuverIndex >= 0 && currentManeuverIndex != prevManeuverIndex
 
-        // 对齐领克原厂 CpRouteGuidanceInfo.copy() 与 CpNaviApiImpl：
-        // 1) 若明确报告车道总数为 0 或在 App 中隐藏车道，立即撤下旧车道；
-        // 2) 若本次 0x5201 为结构化状态帧（含状态/动作索引/路名/来源/车道总数等），但未再携带 currentLaneGuidanceIndex，
-        //    说明同路段已驶过上一路口或当前路口无标准车道指引（例如高德未上报可变车道），立即清空旧车道防粘连；
-        // 3) 仅更新距离/ETA 的纯高频增量帧仍保留当前车道，避免闪烁。
-        val isStructuredRouteFrame = update.guidanceState != null ||
-            maneuverChanged ||
-            update.currentManeuverIndices != null ||
-            update.maneuverCount != null ||
-            update.sourceName != null ||
-            update.currentRoadName != null ||
-            update.destinationName != null ||
-            update.laneGuidanceTotalCount != null
+        // 精准处理车道显隐与跨路口切换，避免误清正常车道或粘连上一路口旧车道：
+        // 1) laneGuidanceTotalCount == 0 或 laneGuidanceShownInApp == false：明确撤下旧车道；
+        // 2) 收到显式 currentLaneGuidanceIndex：更新并恢复显示；
+        // 3) 仅当真的切换转向动作 (maneuverChanged)、偏航/加载重算、或本帧明确携带 laneGuidanceTotalCount 元数据却省略索引时，
+        //    才清空旧车道；普通路名/来源/同状态增量帧绝不误清正在显示的车道！
+        val isReroutingOrLoading = update.guidanceState == CarPlayRouteGuidanceState.REROUTING ||
+            update.guidanceState == CarPlayRouteGuidanceState.LOADING ||
+            update.guidanceState == CarPlayRouteGuidanceState.LOCATING
+        val laneMetadataOmittedCurrentIndex = update.laneGuidanceTotalCount != null &&
+            update.laneGuidanceTotalCount > 0 &&
+            update.currentLaneGuidanceIndex == null
 
         when {
             update.laneGuidanceTotalCount == 0 -> {
@@ -128,7 +126,7 @@ class CarPlayNavigationStateAssembler(
                     laneGuidanceShownInApp = null
                 }
             }
-            isStructuredRouteFrame -> {
+            maneuverChanged || isReroutingOrLoading || laneMetadataOmittedCurrentIndex -> {
                 currentLaneGuidanceIndex = -1
                 laneGuidanceShownInApp = false
             }
@@ -209,17 +207,17 @@ class CarPlayNavigationStateAssembler(
                 return if (wasActive) latestSnapshot else null
             }
         } else {
-            // 仅允许同一 maneuverIndex 的增量帧复用历史箭头；路口切换后新 0x5202 尚未到达时撤下旧箭头，避免错误指引！
+            // 仅允许同一 maneuverIndex 的增量帧复用历史箭头；
+            // 路口切换后若新 0x5202 尚未到达（正常乱序窗口通常为数十毫秒），严格对齐领克原厂 CpNaviApiImpl.updateRouteGuidance：
+            // 跳过本次推送（return null）静待 0x5202 到达后原子刷新，既不将旧箭头错配给新路口距离，也不向 VHAL 误发 naviStatus=0 导致仪表卡片闪退！
             if (sameResolvedManeuver && latestSnapshot.active && latestSnapshot.tbtArrowId > 0) {
                 latestSnapshot.tbtArrowId
             } else if (guidanceState == CarPlayRouteGuidanceState.REROUTING) {
                 lastResolvedManeuverIndex = -1
                 109
             } else {
-                val wasActive = latestSnapshot.active
                 lastResolvedManeuverIndex = -1
-                latestSnapshot = CarPlayHudSnapshot()
-                return if (wasActive) latestSnapshot else null
+                return null
             }
         }
 
@@ -263,15 +261,12 @@ class CarPlayNavigationStateAssembler(
         val remainMeters = distanceRemainingMeters.coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val etaStr = CarPlayTbtMapper.formatNaviEtaString(remainSec, nowMillis = nowMs)
 
-        // 严格尊重 laneGuidanceShownInApp == false；若组内存在任意无有效方向的车道，隐藏整组车道避免错位！
+        // 严格尊重 laneGuidanceShownInApp == false；混合车道中若有无角度可变车道槽位，由 mapLaneGroupIconIds 原位填 62 保持槽位对齐
         val allowShowLane = laneGuidanceShownInApp != false
         val laneArrows = if (currentLaneGuidanceIndex >= 0 && allowShowLane) {
             val laneUpdate = laneGuidances[currentLaneGuidanceIndex]
             if (laneUpdate != null && laneUpdate.lanes.isNotEmpty()) {
-                val mapped = laneUpdate.lanes
-                    .sortedBy { it.index }
-                    .map { CarPlayTbtMapper.mapLaneIconId(it) }
-                if (mapped.any { it < 0 }) emptyList() else mapped
+                CarPlayTbtMapper.mapLaneGroupIconIds(laneUpdate.lanes)
             } else {
                 emptyList()
             }

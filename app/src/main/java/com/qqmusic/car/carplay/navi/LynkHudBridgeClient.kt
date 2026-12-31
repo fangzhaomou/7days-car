@@ -5,6 +5,7 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
+import android.os.SystemClock
 import com.qqmusic.car.navi.PrivilegedRoute
 import com.qqmusic.car.navi.PrivilegedShellBridge
 import com.qqmusic.car.navi.RootMapHandshakeRegistry
@@ -57,6 +58,9 @@ internal class LynkHudBridgeClient(
 
     @Volatile
     private var lastLaneBytes: ByteArray? = null
+
+    @Volatile
+    private var lastActivePushElapsedMs: Long = 0L
 
     val isReady: Boolean
         get() = session?.let { it.vhalReady && it.binder.isBinderAlive } == true
@@ -128,9 +132,13 @@ internal class LynkHudBridgeClient(
         val host = session ?: return@withLock false to "HUD 桥接会话丢失"
 
         val (tbt, eta, lane) = LynkIpcpNaviProto.encodeSnapshot(snapshot, naviAppType = naviAppType)
-        val sendTbt = if (lastTbtBytes?.contentEquals(tbt) == true) null else tbt
+        val nowElapsed = SystemClock.elapsedRealtime()
+        // 活跃导航期间每 4 秒随常规更新顺手重刷一次 TBT + Lane，防止原车高德后台巡航在路口覆写 VHAL 后 CarPlay 仪表长期脱节
+        val needPeriodicRefresh = hasPushedActive &&
+            (nowElapsed - lastActivePushElapsedMs) >= HEARTBEAT_REFRESH_INTERVAL_MS
+        val sendTbt = if (!needPeriodicRefresh && lastTbtBytes?.contentEquals(tbt) == true) null else tbt
         val sendEta = if (lastEtaBytes?.contentEquals(eta) == true) null else eta
-        val sendLane = if (lastLaneBytes?.contentEquals(lane) == true) null else lane
+        val sendLane = if (!needPeriodicRefresh && lastLaneBytes?.contentEquals(lane) == true) null else lane
         if (sendTbt == null && sendEta == null && sendLane == null) {
             return@withLock true to "unchanged"
         }
@@ -143,6 +151,9 @@ internal class LynkHudBridgeClient(
             lastTbtBytes = tbt
             lastEtaBytes = eta
             lastLaneBytes = lane
+            if (sendTbt != null || sendLane != null) {
+                lastActivePushElapsedMs = nowElapsed
+            }
         } else {
             // 部分写入可能已经生效，保守登记清理责任并在宿主失活时重置会话
             if (host.binder.isBinderAlive) {
@@ -282,6 +293,11 @@ internal class LynkHudBridgeClient(
         lastTbtBytes = null
         lastEtaBytes = null
         lastLaneBytes = null
+        lastActivePushElapsedMs = 0L
+    }
+
+    companion object {
+        private const val HEARTBEAT_REFRESH_INTERVAL_MS = 4_000L
     }
 
     private suspend fun startHostInternal(): HostSession? = withContext(Dispatchers.IO) {

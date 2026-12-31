@@ -57,7 +57,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
+            android:configChanges="mcc|mnc|orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="true"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
@@ -73,7 +73,7 @@
         <activity
             android:name=".launcher.CarLauncherActivity"
             android:clearTaskOnLaunch="false"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:configChanges="mcc|mnc|orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
             android:enabled="false"
             android:excludeFromRecents="true"
             android:exported="true"
@@ -92,7 +92,7 @@
         <!-- 车机桌面模式（实验性）独立预览入口：不注册为系统 HOME，随时可在车机或平板上直接预览 -->
         <activity
             android:name=".launcher.CarLauncherPreviewActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:configChanges="mcc|mnc|orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="false"
             android:launchMode="singleTop"
             android:resizeableActivity="true"

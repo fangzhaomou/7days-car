@@ -107,13 +107,17 @@ data class CarPlayManeuverUpdate(
  */
 data class CarPlayLaneInfo(
     val index: Int = 0,
-    /** 0 = NotGood, 1 = Good, 2 = Preferred */
+    /** -1 = 未显式下发, 0 = NotGood, 1 = Good, 2 = Preferred */
     val status: Int = 0,
     /** 车道允许方向角度列表（有符号 int16，0°=直行，-90°=左转，+90°=右转，±180°=掉头） */
     val angles: List<Int> = emptyList(),
     /** 推荐高亮方向角度（可选） */
     val highlightAngle: Int? = null,
-)
+) {
+    companion object {
+        const val STATUS_UNSPECIFIED = -1
+    }
+}
 
 /**
  * Apple iAP2 `0x5204 LaneGuidanceInformation` 完整帧模型。

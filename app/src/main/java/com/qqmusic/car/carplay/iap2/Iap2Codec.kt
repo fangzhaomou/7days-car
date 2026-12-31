@@ -734,7 +734,7 @@ object Iap2Codec {
                 0x0002 -> {
                     val subs = decodeTlvs(p.value, 0, p.value.size)
                     var laneIdx = lanes.size
-                    var laneStatus = 0
+                    var laneStatus = CarPlayLaneInfo.STATUS_UNSPECIFIED
                     val angles = ArrayList<Int>(4)
                     var highlightAngle: Int? = null
                     for (sub in subs) {
