@@ -8,7 +8,7 @@
   <meta name="description" content="七天（7days-car）是面向横屏多声道车机的开源 Android 融合桌面与影音客户端，集成原车地图嵌入、自研无线 CarPlay 接收端（含主驾头枕导航分流与 64-bit EQ / SAF 7.1.2 音乐增强）及流式增量更新（GPLv3）。" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/icon.png" />
-  <link rel="stylesheet" href="/styles.css?v=3" />
+  <link rel="stylesheet" href="/styles.css?v=4" />
 </head>
 <body>
   <div class="ambient-bg" aria-hidden="true">
@@ -62,7 +62,8 @@
         </h1>
 
         <p class="hero-subtitle reveal" style="--delay:130ms">
-          开源 Android 车机融合桌面与多声道影音客户端。基于 Kotlin、Jetpack Compose、Media3 与 C11 NDK 构建，集成原车地图嵌入、自研无线 CarPlay 接收端（含主驾头枕导航独立分流与 64-bit EQ / SAF 7.1.2 音乐增强）及流式差分更新，主要面向领克 08 / Flyme Auto 等横屏座舱。
+          开源 Android 车机融合桌面与多声道影音客户端。基于 Kotlin、Jetpack Compose、Media3 与 C11 NDK 构建，集成原车地图嵌入、无线 CarPlay 接收端（调用原车自带苹果官方 MFi 硬件授权，支持主驾头枕导航独立分流与 64-bit EQ / SAF 7.1.2 音乐增强）及流式差分更新。<br />
+          <span class="hero-notice">实测范围说明：目前仅在 <strong>2023 款领克 08（不加包）</strong> 车型上完成实车测试；其他年款、加包配置或车型暂未验证。</span>
         </p>
 
         <div class="hero-cta reveal" style="--delay:175ms">
@@ -664,12 +665,12 @@
 
           <article class="bento-card reveal" style="--delay:55ms">
             <div class="bento-kicker">WIRELESS CARPLAY STACK</div>
-            <h3>原生硬件认证与协议全栈</h3>
+            <h3>基于原车苹果硬件授权的协议全栈</h3>
             <p>
-              直调板载 MFi 3.0 硬件芯片（I2C JNI），自研 HAP/SRTP 加密（X25519 / Ed25519 / ChaCha20-Poly1305）、蓝牙 iAP2 握手、5GHz 热点共享网络、硬件连续曲率圆角、昼夜外观同步及 AR-HUD 转向车道桥接。
+              直接调用车机出厂自带的 Apple MFi 3.0 硬件认证协处理器（使用原车合法苹果授权，不破解、不绕过），实现 HAP/SRTP 加密（X25519 / Ed25519 / ChaCha20-Poly1305）、蓝牙 iAP2 握手、5GHz 热点共享、硬件连续曲率圆角、昼夜外观同步及 AR-HUD 转向车道桥接。
             </p>
             <div class="bento-tags">
-              <span>MFi 3.0 硬件认证</span>
+              <span>原车 MFi 3.0 硬件授权</span>
               <span>iAP2-over-Wi-Fi 封面同步</span>
               <span>双音源免重连热切</span>
             </div>
@@ -775,7 +776,7 @@
               本项目以 <strong>GNU GPL v3.0</strong> 协议开源。允许自由使用、学习、修改与再分发；任何基于本项目的修改、衍生或打包分发版本须保持同样以 GPLv3 开源并保留原始版权声明。
             </p>
             <p class="oss-disclaimer">
-              免责声明：本项目仅供个人技术研究与自用体验，与腾讯 / QQ 音乐、领克、吉利、Apple 等官方无任何关联。客户端不内置版权音频内容，不包含任何 DRM 破解或 VIP 绕过逻辑。行车过程中请始终注意驾驶安全。
+              适用与免责声明：本项目目前仅在 2023 款领克 08（不加包）车型上完成实车测试；无线 CarPlay 使用原车自带的苹果官方 MFi 硬件授权芯片完成认证，不包含任何授权绕过、DRM 破解或 VIP 绕过逻辑。本项目仅供个人技术研究与自用体验，与腾讯 / QQ 音乐、领克、吉利、Apple 等官方无任何关联，行车过程中请始终注意驾驶安全。
             </p>
           </div>
           <div class="oss-links">
@@ -811,6 +812,6 @@
     </div>
   </footer>
 
-  <script src="/app.js?v=3" defer></script>
+  <script src="/app.js?v=4" defer></script>
 </body>
 </html>

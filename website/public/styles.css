@@ -456,6 +456,21 @@ button { font: inherit; color: inherit; }
   color: var(--text-secondary);
 }
 
+.hero-notice {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 5px 12px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(125, 211, 252, 0.22);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.hero-notice strong {
+  color: var(--ice-300);
+}
+
 .hero-cta {
   display: flex;
   flex-wrap: wrap;
