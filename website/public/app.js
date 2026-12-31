@@ -549,38 +549,11 @@
           }
         });
       }
-
-      const patchesEl = document.getElementById("rel-patches");
-      if (patchesEl) {
-        patchesEl.innerHTML = "";
-        const patches = Array.isArray(data.patches) ? data.patches : [];
-        if (patches.length === 0) {
-          patchesEl.innerHTML = '<li class="patch-empty">当前版本暂无历史差分补丁，客户端将自动走全量下载。</li>';
-        } else {
-          patches.forEach((p) => {
-            const pSize = Number(p.patchSize || p.patchSizeBytes || 0);
-            const pText = formatBytes(pSize);
-            const savedPct =
-              sizeBytes > 0 && pSize > 0
-                ? Math.max(1, Math.min(99, Math.round((1 - pSize / sizeBytes) * 100)))
-                : 0;
-            const fromVer = p.fromVersionName
-              ? `v${String(p.fromVersionName).replace(/^v/i, "")}`
-              : `code ${p.fromVersionCode}`;
-            const li = document.createElement("li");
-            li.className = "patch-item";
-            li.innerHTML = `<span class="patch-route">${fromVer} → ${ver}</span><span class="patch-meta">${pText}${savedPct ? ` · 省流 ${savedPct}%` : ""}</span>`;
-            patchesEl.appendChild(li);
-          });
-        }
-      }
     } catch {
       const relVer = document.getElementById("rel-version");
       if (relVer) relVer.textContent = "开源构建版";
       const changelogEl = document.getElementById("rel-changelog");
       if (changelogEl) changelogEl.textContent = "请前往 GitHub 仓库查看最新版本与发布说明。";
-      const patchesEl = document.getElementById("rel-patches");
-      if (patchesEl) patchesEl.innerHTML = '<li class="patch-empty">客户端内置 QQPATCH1 自动差分升级支持。</li>';
     }
   }
 

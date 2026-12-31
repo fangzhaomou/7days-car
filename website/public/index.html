@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#05070C" />
   <title>七天 · 7days-car · Android 车机融合桌面、无线 CarPlay 与 7.1.2 全景声</title>
-  <meta name="description" content="七天（7days-car）是面向横屏多声道车机的开源 Android 融合桌面与影音客户端，集成原车地图嵌入、自研无线 CarPlay 接收端（含主驾头枕导航分流与 64-bit EQ / SAF 7.1.2 音乐增强）及流式增量更新（GPLv3）。" />
+  <meta name="description" content="七天（7days-car）是面向横屏多声道车机的开源 Android 融合桌面与影音客户端，集成原车地图嵌入、基于原车苹果 MFi 授权的无线 CarPlay 接收端（含主驾头枕导航分流与 64-bit EQ / SAF 7.1.2 音乐增强）及多通道安装（GPLv3）。" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/icon.png" />
-  <link rel="stylesheet" href="/styles.css?v=6" />
+  <link rel="stylesheet" href="/styles.css?v=7" />
 </head>
 <body>
   <div class="ambient-bg" aria-hidden="true">
@@ -62,7 +62,7 @@
         </h1>
 
         <p class="hero-subtitle reveal" style="--delay:130ms">
-          开源 Android 车机融合桌面与多声道影音客户端。基于 Kotlin、Jetpack Compose、Media3 与 C11 NDK 构建，集成原车地图嵌入、无线 CarPlay 接收端（调用原车自带苹果官方 MFi 硬件授权，支持主驾头枕导航独立分流与 64-bit EQ / SAF 7.1.2 音乐增强）及流式差分更新。<br />
+          开源 Android 车机融合桌面与多声道影音客户端。基于 Kotlin、Jetpack Compose、Media3 与 C11 NDK 构建，集成原车地图嵌入与无线 CarPlay 接收端（调用原车自带苹果官方 MFi 硬件授权，支持主驾头枕导航独立分流与 64-bit EQ / SAF 7.1.2 音乐增强）。<br />
           <span class="hero-notice">实测范围说明：目前仅在 <strong>2023 款领克 08（不加包）</strong> 车型上完成实车测试；其他年款、加包配置或车型暂未验证。</span>
         </p>
 
@@ -1006,15 +1006,15 @@
           </article>
 
           <article class="bento-card reveal" style="--delay:130ms">
-            <div class="bento-kicker">OTA · QQPATCH1</div>
-            <h3>流式增量更新与四通道车机安装</h3>
+            <div class="bento-kicker">HUD BRIDGE &amp; INSTALLATION</div>
+            <h3>AR-HUD 导航桥接与四通道车机安装</h3>
             <p>
-              基于 Cloudflare R2 与优选节点分发，C 层 <code>QQPATCH1</code> 二进制差分补丁体积缩小 80%+，全链路 SHA-256 校验；提供本机回环 ADB（多用户适配）、EVCC、系统安装器与公共 Download 自动另存四种安装方式。
+              支持将无线 CarPlay 导航转向与车道信息经 <code>iAP2 → VHAL IPCP</code> 桥接至原车 AR-HUD（并提供实验性 12.3" 仪表盘地图视图开关）；安装包提供本机回环 ADB（多用户适配）、EVCC、系统安装器与公共 Download 另存四种车机安装方式。
             </p>
             <div class="bento-tags">
-              <span>差分省流 80%+</span>
-              <span>SHA-256 强校验</span>
-              <span>dadb / EVCC 安装</span>
+              <span>AR-HUD 转向 / 车道</span>
+              <span>dadb 本机回环安装</span>
+              <span>EVCC / 系统安装器</span>
             </div>
           </article>
         </div>
@@ -1064,16 +1064,17 @@
               <pre class="changelog-box" id="rel-changelog">正在读取最新更新日志…</pre>
             </div>
             <div class="release-col">
-              <h4>可用增量补丁（客户端内自动匹配）</h4>
-              <ul class="patch-list" id="rel-patches">
-                <li class="patch-empty">正在读取补丁清单…</li>
-              </ul>
-
-              <h4 class="mt-20">安装与升级方式</h4>
+              <h4>安装与升级方式</h4>
               <ol class="install-steps">
-                <li><strong>已安装旧版</strong>：在应用「设置 → 检查更新」直接增量下载，推荐使用本机回环 ADB 安装。</li>
+                <li><strong>已安装旧版</strong>：在应用「设置 → 检查更新」直接在线更新，推荐使用本机回环 ADB 安装。</li>
                 <li><strong>首次安装</strong>：下载 APK 后通过 ADB、EVCC 或车机文件管理器安装。</li>
                 <li><strong>自行编译</strong>：克隆公开仓库后通过 Gradle 8.11.1 + NDK 28 构建。</li>
+              </ol>
+
+              <h4 class="mt-20">适用与校验说明</h4>
+              <ol class="install-steps">
+                <li><strong>实测车型</strong>：目前仅在 2023 款领克 08（不加包）完成实车验证。</li>
+                <li><strong>完整性校验</strong>：下载完成后可核对上方 SHA-256 摘要，确保安装包完整无篡改。</li>
               </ol>
             </div>
           </div>
@@ -1128,6 +1129,6 @@
     </div>
   </footer>
 
-  <script src="/app.js?v=6" defer></script>
+  <script src="/app.js?v=7" defer></script>
 </body>
 </html>
