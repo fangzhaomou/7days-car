@@ -2,8 +2,6 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-> 原工程名 `qqmusic-car`（包名保持 `com.qqmusic.car` 以兼容既有设备在线覆盖与增量升级）。得名于 2026-12-24 至 2026-12-31 连续七天构建成型，也寓意一周七天的座舱行车陪伴。
-
 基于 **Kotlin + Jetpack Compose + AndroidX Media3 + C11 NDK (SAF / libvorbis / FLAC / 64-bit EQ)** 自研的 Android 车机融合桌面与高解析影音客户端，面向 **领克 08 / Flyme Auto** 等横屏多声道座舱深度定制，同时完整适配车机 2/3 分屏、1/2 分屏、1/3 窄分屏、平板与手机竖屏。
 
 > **当前版本**：`v2.3.2`（`versionCode 103`，`arm64-v8a`，`minSdk 29` / `targetSdk 34`） · **开源协议**：[GNU GPL v3.0](LICENSE)
