@@ -4,7 +4,7 @@
 
 基于 **Kotlin + Jetpack Compose + AndroidX Media3 + C11 NDK (SAF / libvorbis / FLAC / 64-bit EQ)** 自研的 Android 车机融合桌面与高解析影音客户端，面向 **领克 08 / Flyme Auto** 等横屏多声道座舱深度定制，同时完整适配车机 2/3 分屏、1/2 分屏、1/3 窄分屏、平板与手机竖屏。
 
-> **当前版本**：`v2.3.2`（`versionCode 103`，`arm64-v8a`，`minSdk 29` / `targetSdk 34`） · **开源协议**：[GNU GPL v3.0](LICENSE)
+> **官方网站**：[https://7days.6di.top](https://7days.6di.top) · **当前版本**：`v2.3.2`（`versionCode 103`，`arm64-v8a`，`minSdk 29` / `targetSdk 34`） · **开源协议**：[GNU GPL v3.0](LICENSE)
 
 ---
 
@@ -64,6 +64,7 @@
 ├── design-system/qqmusic-car/MASTER.md   # 视觉与交互设计规范
 ├── docs/TARGET_HEADUNIT_LYNK08.md        # 2023 款领克 08 实车硬件与音频总线测绘档案
 ├── scripts/publish_release.sh            # Cloudflare R2 一键两阶段原子发版脚本
+├── website/                              # 七天官方网站源码（Cloudflare Workers 托管）
 └── tools/
     ├── qqapkdiff.c                       # 宿主机 APK 差分补丁生成工具
     └── build_patch.sh                    # 一键构建 qqapkdiff 并生成/校验 .qqpatch

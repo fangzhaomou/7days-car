@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#05070C" />
+  <title>七天 · Android 车机融合桌面、无线 CarPlay 与高解析空间音频</title>
+  <meta name="description" content="七天（7days-car）是一款面向横屏多声道座舱的开源 Android 车机融合桌面与高解析影音系统：方案 B1 三栏真地图融合、自研无线 CarPlay 全栈接收端、双引擎 7.1.2 全景声、64-bit 原生 EQ 与流式增量升级（GPLv3）。" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="glow glow-top"></div>
+    <div class="glow glow-side"></div>
+  </div>
+
+  <!-- 悬浮磨砂顶栏 -->
+  <header class="navbar">
+    <div class="container navbar-inner">
+      <a class="brand" href="#top" aria-label="七天 首页">
+        <img class="brand-icon" src="/icon.png" alt="七天 图标" width="32" height="32" />
+        <span class="brand-name">七天</span>
+        <span class="brand-badge" id="nav-version">GPLv3</span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#cockpit">座舱预览</a>
+        <a href="#features">核心特性</a>
+        <a href="#releases">版本下载</a>
+        <a href="#open-source">开源协议</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn-ghost" href="https://github.com/fangzhaomou/7days-car" target="_blank" rel="noopener noreferrer">
+          <svg class="ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.38 6.84 9.74.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.36 1.12 2.94.86.09-.67.35-1.12.64-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.3 9.3 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.25 10.25 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn-primary btn-sm" id="nav-download" href="#releases">下载 APK</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero 首屏 -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <div class="hero-icon-wrap">
+          <img class="hero-icon" src="/icon.png" alt="七天应用图标" width="88" height="88" />
+        </div>
+
+        <div class="hero-eyebrow">
+          <span class="dot-live"></span>
+          <span>Android 车机融合桌面 · 无线 CarPlay · 7.1.2 全景声</span>
+        </div>
+
+        <h1 class="hero-title">
+          一周七天，<br class="br-sm" />重新定义<span class="text-ice">座舱影音</span>体验
+        </h1>
+
+        <p class="hero-subtitle">
+          基于 Kotlin、Jetpack Compose、Media3 与 C11 NDK 自研。将原车真地图、无线 CarPlay 全栈接收端、双引擎空间音频与 64-bit 原生参量 EQ 融于一套零冗余的横屏多声道座舱桌面。
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn-primary btn-lg" id="hero-download" href="https://github.com/fangzhaomou/7days-car/releases" rel="noopener noreferrer">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span id="hero-download-label">获取最新安装包</span>
+          </a>
+          <a class="btn-glass btn-lg" href="https://github.com/fangzhaomou/7days-car" target="_blank" rel="noopener noreferrer">
+            <span>浏览源码 · GPLv3</span>
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+          </a>
+        </div>
+
+        <div class="hero-meta" id="hero-meta">
+          <span class="meta-pill" id="meta-ver">Android 10+ · arm64-v8a</span>
+          <span class="meta-sep">·</span>
+          <span class="meta-pill" id="meta-size">原生 C11 NDK DSP</span>
+          <span class="meta-sep">·</span>
+          <span class="meta-pill" id="meta-date">增量补丁省流 80%+</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 交互式 15.4" 三栏座舱体验舞台 -->
+    <section class="section cockpit-section" id="cockpit">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-tag">INTERACTIVE COCKPIT</span>
+          <h2 class="section-title">三栏融合座舱，一屏掌控全局</h2>
+          <p class="section-desc">
+            点击下方模拟车机最左侧导航栏，亲自体验<strong>原车真地图</strong>、<strong>自研无线 CarPlay</strong> 与 <strong>7.1.2 全景声点测</strong>的无缝切换。
+          </p>
+        </div>
+
+        <div class="cockpit-bezel">
+          <div class="cockpit-status-bar">
+            <span class="sb-left">15:40 · 5G · Flyme Auto</span>
+            <span class="sb-center" id="cockpit-mode-pill">方案 B1 · 三栏融合桌面</span>
+            <span class="sb-right">SAF 7.1.2 · 48 kHz · 60 fps</span>
+          </div>
+
+          <div class="cockpit-grid">
+            <!-- 最左 68dp 极简导航柱 -->
+            <aside class="ck-rail" aria-label="座舱左侧导航">
+              <div class="ck-rail-logo" title="七天">
+                <img src="/icon.png" alt="七天" width="28" height="28" />
+              </div>
+
+              <div class="ck-rail-group">
+                <button class="ck-rail-btn active" type="button" data-stage="map" aria-pressed="true" title="原车真地图">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+                  <span>地图</span>
+                </button>
+                <button class="ck-rail-btn" type="button" data-stage="carplay" aria-pressed="false" title="无线 CarPlay">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="3"/><polygon points="10 8.5 15.5 11 10 13.5 10 8.5" fill="currentColor"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+                  <span>CarPlay</span>
+                </button>
+                <button class="ck-rail-btn" type="button" data-stage="spatial" aria-pressed="false" title="7.1.2 全景声">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.5"/><path d="M16.24 7.76a6 6 0 0 1 0 8.48"/><path d="M7.76 16.24a6 6 0 0 1 0-8.48"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>
+                  <span>全景声</span>
+                </button>
+              </div>
+            </aside>
+
+            <!-- 左侧 1/3 羽化融雾音乐舞台 -->
+            <section class="ck-music" aria-label="融合音乐舞台">
+              <div class="ck-music-cover" id="ck-cover">
+                <div class="vinyl-sheen"></div>
+                <div class="cover-art-ring">
+                  <span class="cover-badge">192kHz</span>
+                </div>
+                <div class="cover-eq-bars" id="ck-eq-bars" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span>
+                </div>
+              </div>
+
+              <div class="ck-track-info">
+                <div class="ck-track-title" id="ck-track-title">晴天 · 臻品母带</div>
+                <div class="ck-track-artist" id="ck-track-artist">7.1.2 离散全景声 · bus3 独占总线</div>
+              </div>
+
+              <div class="ck-chips">
+                <span class="chip chip-ice">AI00 192k</span>
+                <span class="chip chip-green">SAF 7.1.2</span>
+                <span class="chip">EQ · 温暖原声</span>
+              </div>
+
+              <div class="ck-progress">
+                <div class="ck-progress-track">
+                  <div class="ck-progress-fill" id="ck-progress-fill"></div>
+                </div>
+                <div class="ck-progress-time">
+                  <span id="ck-time-cur">01:42</span>
+                  <span>04:29</span>
+                </div>
+              </div>
+
+              <div class="ck-controls">
+                <button class="ck-ctrl-btn" type="button" id="ck-prev" aria-label="上一首">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+                </button>
+                <button class="ck-ctrl-btn ck-ctrl-play" type="button" id="ck-play" aria-label="播放或暂停">
+                  <svg id="ck-play-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+                </button>
+                <button class="ck-ctrl-btn" type="button" id="ck-next" aria-label="下一首">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg>
+                </button>
+              </div>
+            </section>
+
+            <!-- 右侧 2/3 主舞台（地图 / CarPlay / 全景声点测切换） -->
+            <section class="ck-stage" aria-live="polite">
+              <!-- 视图 1：原车真地图融合 -->
+              <div class="stage-panel active" data-panel="map">
+                <div class="map-canvas">
+                  <svg class="map-roads" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="routeGrad" x1="0" y1="1" x2="0.6" y2="0">
+                        <stop offset="0%" stop-color="#38BDF8"/>
+                        <stop offset="100%" stop-color="#34D399"/>
+                      </linearGradient>
+                    </defs>
+                    <rect width="640" height="360" fill="#0B1320"/>
+                    <g stroke="rgba(148,163,184,0.12)" stroke-width="2" fill="none">
+                      <path d="M0 70 H640 M0 160 H640 M0 265 H640"/>
+                      <path d="M110 0 V360 M250 0 V360 M430 0 V360 M555 0 V360"/>
+                      <path d="M40 360 L220 120 L580 30" stroke="rgba(148,163,184,0.18)" stroke-width="8"/>
+                    </g>
+                    <path d="M292 355 C296 285 318 242 352 195 C382 152 425 112 486 48" stroke="url(#routeGrad)" stroke-width="11" stroke-linecap="round" fill="none" opacity="0.28"/>
+                    <path d="M292 355 C296 285 318 242 352 195 C382 152 425 112 486 48" stroke="url(#routeGrad)" stroke-width="5" stroke-linecap="round" fill="none"/>
+                    <circle cx="322" cy="242" r="15" fill="rgba(56,189,248,0.22)"/>
+                    <polygon points="322,230 331,250 322,245 313,250" fill="#38BDF8"/>
+                  </svg>
+                  <div class="map-hud-card">
+                    <div class="hud-turn">↗</div>
+                    <div>
+                      <div class="hud-dist">320 米后右前方进入高架</div>
+                      <div class="hud-sub">AR-HUD · 仪表联动 · 车规惯导完整保留</div>
+                    </div>
+                  </div>
+                  <div class="map-bottom-pill">
+                    <span>预计 18 分钟 · 14.6 km</span>
+                    <span class="pill-tag">原车真地图零损嵌入</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 视图 2：无线 CarPlay 接收端 -->
+              <div class="stage-panel" data-panel="carplay">
+                <div class="cp-frame">
+                  <div class="cp-dock">
+                    <span class="cp-time">15:40</span>
+                    <div class="cp-sig">5G</div>
+                    <div class="cp-apps">
+                      <span class="cp-app cp-app-map"></span>
+                      <span class="cp-app cp-app-music"></span>
+                      <span class="cp-app cp-app-phone"></span>
+                    </div>
+                    <div class="cp-home-dots"><i></i><i></i><i></i><i></i></div>
+                  </div>
+                  <div class="cp-dash">
+                    <div class="cp-card cp-card-nav">
+                      <div class="cp-card-kicker">无线 CarPlay · 60fps 硬件圆角</div>
+                      <div class="cp-card-big">前方 450 米左转</div>
+                      <div class="cp-card-sub">导航语音自动分流至主驾头枕 bus1 · 不打断音乐</div>
+                    </div>
+                    <div class="cp-card-row">
+                      <div class="cp-card cp-card-mini">
+                        <div class="cp-card-kicker">硬件认证与加密</div>
+                        <div class="cp-mini-val">MFi 3.0 · HAP / SRTP</div>
+                      </div>
+                      <div class="cp-card cp-card-mini">
+                        <div class="cp-card-kicker">双音源热切</div>
+                        <div class="cp-mini-val">iAP2 歌名封面全皮肤同步</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 视图 3：7.1.2 全景声俯视点测 -->
+              <div class="stage-panel" data-panel="spatial">
+                <div class="spatial-stage">
+                  <div class="spatial-head">
+                    <span class="spatial-title">7.1.2 离散声道座舱点测（点击扬声器点）</span>
+                    <span class="spatial-readout" id="spatial-readout">当前已选：TSL 左顶天空 · 独立物理总线 bus3</span>
+                  </div>
+                  <div class="cabin-outline">
+                    <button class="spk" type="button" style="left:22%;top:16%" data-spk="FL 左前主声道 · 48kHz 3D-VBAP">FL</button>
+                    <button class="spk" type="button" style="left:50%;top:11%" data-spk="FC 中置人声定位 · 稳定声像中心">FC</button>
+                    <button class="spk" type="button" style="left:78%;top:16%" data-spk="FR 右前主声道 · 48kHz 3D-VBAP">FR</button>
+                    <button class="spk spk-sky active" type="button" style="left:33%;top:42%" data-spk="TSL 左顶天空 · 独立物理天空通道">TSL</button>
+                    <button class="spk spk-sky" type="button" style="left:67%;top:42%" data-spk="TSR 右顶天空 · 独立物理天空通道">TSR</button>
+                    <button class="spk" type="button" style="left:16%;top:54%" data-spk="SL 左中环绕 · 侧向声场延展">SL</button>
+                    <button class="spk" type="button" style="left:84%;top:54%" data-spk="SR 右中环绕 · 侧向声场延展">SR</button>
+                    <button class="spk" type="button" style="left:26%;top:82%" data-spk="BL 左后环绕 · 后排包络沉浸">BL</button>
+                    <button class="spk spk-lfe" type="button" style="left:50%;top:86%" data-spk="LFE 超低音炮 · 95Hz LR4 延时对齐">LFE</button>
+                    <button class="spk" type="button" style="left:74%;top:82%" data-spk="BR 右后环绕 · 后排包络沉浸">BR</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 核心特性 Bento Grid -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-tag">CAPABILITIES</span>
+          <h2 class="section-title">为真实车机硬件打造的每一处细节</h2>
+          <p class="section-desc">
+            从原生 C11 音频管线到无线 CarPlay 协议栈，每个模块都以车机 60fps 低负载与实车多声道稳定性为第一原则。
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-wide">
+            <div class="bento-kicker">LAUNCHER · 方案 B1</div>
+            <h3>三栏融合桌面 &amp; 8 套播放页皮肤</h3>
+            <p>
+              无缝嵌入原车地图并完整保留原厂仪表投屏、AR-HUD、车规惯导与 NOA；左侧 1/3 羽化融雾音乐舞台与最左常驻切换栏让地图与无线 CarPlay 一键切换，内置 4 套沉浸歌词 + 4 套横屏无歌词纯享皮肤，同时自适应 2/3、1/2、1/3 分屏与平板竖屏。
+            </p>
+            <div class="bento-tags">
+              <span>2560×1600 等比画布</span>
+              <span>零遮挡三栏布局</span>
+              <span>iOS 风格多层压屏窗</span>
+            </div>
+          </article>
+
+          <article class="bento-card bento-wide bento-accent">
+            <div class="bento-kicker">WIRELESS CARPLAY</div>
+            <h3>自研无线 CarPlay 全栈接收端</h3>
+            <p>
+              直调车机板载 MFi 3.0 硬件认证芯片，内置完整 HAP / SRTP 加密（X25519 / Ed25519 / ChaCha20-Poly1305）、蓝牙 iAP2 握手、5GHz 热点共享网络、硬件连续曲率圆角与昼夜外观同步；导航/通话经主驾头枕独立播报，曲目与高清封面经 iAP2-over-Wi-Fi 同步至全套皮肤与仪表 HUD。
+            </p>
+            <div class="bento-tags">
+              <span>MFi 3.0 硬件认证</span>
+              <span>头枕 bus1 独立分流</span>
+              <span>bus3 双音源热切</span>
+              <span>AR-HUD 导航桥接</span>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-kicker">SPATIAL AUDIO</div>
+            <h3>双引擎 7.1.2 全景声 &amp; 21 款车型档案</h3>
+            <p>
+              集成开源 Spatial Audio Framework (SAF) NDK 原生引擎与纯 Kotlin STFT 双引擎无缝热切，支持 48/96/192 kHz 自适应 afSTFT、瞬态抑制与延时对齐 LFE；内置 21 款车型多声道物理总线映射与原生 Xiph 12ch Vorbis / FLAC 解码。
+            </p>
+            <div class="bento-tags">
+              <span>SAF + STFT 双引擎</span>
+              <span>192kHz 臻品母带</span>
+              <span>12ch Vorbis / FLAC</span>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-kicker">NATIVE 64-BIT DSP</div>
+            <h3>专业原生 EQ 调音台 &amp; 智能曲风 Auto-EQ</h3>
+            <p>
+              C11 双精度双二阶滤波内核，支持最高 16 段参量 PEQ / 10 段图形 GEQ、20ms 无爆音交叉淡化、防削顶前级补偿与 ISO 226 等响度；内置 30 套声学预设并支持 REW / AutoEQ 导入导出，同时作用于本地音乐与无线 CarPlay 媒体流。
+            </p>
+            <div class="bento-tags">
+              <span>64-bit PEQ / GEQ</span>
+              <span>29 种流派 Auto-EQ</span>
+              <span>REW 导入导出</span>
+            </div>
+          </article>
+
+          <article class="bento-card bento-full">
+            <div class="bento-full-body">
+              <div>
+                <div class="bento-kicker">OTA ENGINE · QQPATCH1</div>
+                <h3>C 层流式增量更新 &amp; 车机四通道安装</h3>
+                <p>
+                  基于 Cloudflare R2 与优选边缘加速节点分发，采用自研 <code>QQPATCH1</code> 二进制差分补丁（体积较全量包缩减 80%+）并执行全链路 SHA-256 强校验；针对封闭车机环境提供<strong>本机回环 ADB（dadb 多用户适配）</strong>、<strong>EVCC 助手</strong>、<strong>系统安装器</strong>与<strong>公共 Download 自动另存</strong>四通道无缝升级。
+                </p>
+              </div>
+              <div class="ota-stats">
+                <div class="stat-box">
+                  <span class="stat-num">80%+</span>
+                  <span class="stat-label">差分补丁省流量</span>
+                </div>
+                <div class="stat-box">
+                  <span class="stat-num">SHA-256</span>
+                  <span class="stat-label">端到端字节强校验</span>
+                </div>
+                <div class="stat-box">
+                  <span class="stat-num">4 通道</span>
+                  <span class="stat-label">封闭车机免折腾安装</span>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 版本发布与校验下载 -->
+    <section class="section" id="releases">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-tag">DOWNLOAD &amp; VERIFY</span>
+          <h2 class="section-title">下载与版本校验</h2>
+          <p class="section-desc">
+            安装包通过 Cloudflare 优选边缘节点加速分发，每次发版均自动同步版本清单与 SHA-256 校验摘要。
+          </p>
+        </div>
+
+        <div class="release-card">
+          <div class="release-top">
+            <div>
+              <div class="release-badges">
+                <span class="badge-ice" id="rel-version">读取最新版本中…</span>
+                <span class="badge-muted" id="rel-arch">arm64-v8a · Android 10+</span>
+                <span class="badge-muted" id="rel-date">—</span>
+              </div>
+              <h3 class="release-heading" id="rel-title">七天 车机正式版</h3>
+            </div>
+            <div class="release-actions">
+              <a class="btn-primary btn-lg" id="rel-download-btn" href="https://github.com/fangzhaomou/7days-car/releases" rel="noopener noreferrer">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span id="rel-download-text">下载正式版 APK</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="release-sha-row" id="rel-sha-row" hidden>
+            <span class="sha-label">SHA-256</span>
+            <code class="sha-value" id="rel-sha">—</code>
+            <button class="btn-copy" type="button" id="btn-copy-sha">复制</button>
+          </div>
+
+          <div class="release-body">
+            <div class="release-col">
+              <h4>更新日志</h4>
+              <pre class="changelog-box" id="rel-changelog">正在同步最新更新日志…</pre>
+            </div>
+            <div class="release-col">
+              <h4>可用增量补丁（客户端内自动匹配）</h4>
+              <ul class="patch-list" id="rel-patches">
+                <li class="patch-empty">正在读取补丁信息…</li>
+              </ul>
+
+              <h4 class="mt-20">推荐安装与升级方式</h4>
+              <ol class="install-steps">
+                <li><strong>已安装旧版</strong>：直接在应用「设置 → 检查更新」一键增量下载，推荐选「ADB 安装（车机推荐）」。</li>
+                <li><strong>首次安装</strong>：下载 APK 后通过 ADB、EVCC 或车机文件管理器安装。</li>
+                <li><strong>从源码构建</strong>：克隆仓库后使用 Android Studio / Gradle 8.11.1 + NDK 28 编译即可。</li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 开源协议与致谢 -->
+    <section class="section" id="open-source">
+      <div class="container">
+        <div class="oss-card">
+          <div class="oss-main">
+            <span class="section-tag">OPEN SOURCE · GPLv3</span>
+            <h2>以 GNU GPL v3.0 协议完全开源</h2>
+            <p>
+              本项目遵循 <strong>GNU General Public License v3.0</strong> 开源发布：你可以自由学习、修改、自用与再分发；任何基于本项目的修改、衍生或打包分发版本，均须同样以 GPLv3 开源并保留原始版权声明。
+            </p>
+            <p class="oss-disclaimer">
+              免责声明：本项目仅供个人技术研究、座舱音频探索与自用体验，与腾讯 / QQ 音乐、领克、吉利、Apple 等官方无任何关联。客户端不内置任何版权音频资源，不包含任何 DRM 破解或 VIP 绕过逻辑。行车途中请始终优先保障驾驶安全。
+            </p>
+          </div>
+          <div class="oss-links">
+            <a class="oss-link-item" href="https://github.com/fangzhaomou/7days-car" target="_blank" rel="noopener noreferrer">
+              <span>GitHub 开源仓库</span>
+              <span>fangzhaomou/7days-car ↗</span>
+            </a>
+            <a class="oss-link-item" href="https://github.com/fangzhaomou/7days-car/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
+              <span>开源协议全文</span>
+              <span>GNU GPL v3.0 ↗</span>
+            </a>
+            <a class="oss-link-item" href="https://github.com/fangzhaomou/7days-car/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">
+              <span>第三方开源组件声明</span>
+              <span>SAF / Media3 / libvorbis / dr_libs ↗</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="/icon.png" alt="七天" width="22" height="22" />
+        <span>七天 · 7days-car</span>
+      </div>
+      <div class="footer-meta">
+        <span>GNU GPL v3.0</span>
+        <span>·</span>
+        <span>Cloudflare Edge Accelerated</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

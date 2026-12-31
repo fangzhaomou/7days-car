@@ -15,3 +15,4 @@ captures/
 tools/qqapkdiff
 sr_records/
 cloudflare/**/wrangler.jsonc
+website/wrangler.jsonc
