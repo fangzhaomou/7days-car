@@ -17,7 +17,7 @@
   </a>
   <img src="https://img.shields.io/badge/Android-10%2B%20(arm64--v8a)-10B981?style=flat-square&logo=android&logoColor=white" alt="Android 10+" />
   <img src="https://img.shields.io/badge/Stack-Kotlin%20%7C%20Compose%20%7C%20C11%20NDK-334155?style=flat-square" alt="Tech Stack" />
-  <img src="https://img.shields.io/badge/Version-v2.3.6-1E293B?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v2.3.7-1E293B?style=flat-square" alt="Version" />
 </p>
 
 <p>

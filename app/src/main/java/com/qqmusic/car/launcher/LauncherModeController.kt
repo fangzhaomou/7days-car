@@ -71,6 +71,21 @@ enum class LauncherMapSource(val storageValue: String, val label: String) {
     }
 }
 
+enum class LauncherSplitArrangement(val storageValue: String, val label: String) {
+    MUSIC_LEFT_MAP_RIGHT("music_left_map_right", "左音乐 · 右地图/CarPlay"),
+    MAP_LEFT_MUSIC_RIGHT("map_left_music_right", "左地图/CarPlay · 右音乐");
+
+    fun toggled(): LauncherSplitArrangement = when (this) {
+        MUSIC_LEFT_MAP_RIGHT -> MAP_LEFT_MUSIC_RIGHT
+        MAP_LEFT_MUSIC_RIGHT -> MUSIC_LEFT_MAP_RIGHT
+    }
+
+    companion object {
+        fun fromStorage(raw: String?): LauncherSplitArrangement =
+            entries.firstOrNull { it.storageValue == raw } ?: MUSIC_LEFT_MAP_RIGHT
+    }
+}
+
 @Immutable
 data class LauncherProbeReport(
     val checkedAtMs: Long = 0L,
@@ -127,6 +142,7 @@ object LauncherModeController {
     private const val KEY_AUDIO_CARD_DOCK_POS = "mini_audio_card_dock_pos"
     private const val KEY_COLOR_STYLE = "launcher_color_style"
     private const val KEY_MAP_SOURCE = "launcher_preferred_map_source"
+    private const val KEY_SPLIT_ARRANGEMENT = "launcher_split_arrangement"
     private const val KEY_CARPLAY_PACKAGE = "launcher_carplay_package"
     private const val KEY_CARPLAY_ACTIVITY = "launcher_carplay_activity"
     private const val KEY_CARPLAY_LABEL = "launcher_carplay_label"
@@ -216,6 +232,19 @@ object LauncherModeController {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_MAP_SOURCE, source.storageValue)
+            .apply()
+    }
+
+    fun getSplitArrangement(context: Context): LauncherSplitArrangement {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SPLIT_ARRANGEMENT, null)
+        return LauncherSplitArrangement.fromStorage(raw)
+    }
+
+    fun setSplitArrangement(context: Context, arrangement: LauncherSplitArrangement) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SPLIT_ARRANGEMENT, arrangement.storageValue)
             .apply()
     }
 

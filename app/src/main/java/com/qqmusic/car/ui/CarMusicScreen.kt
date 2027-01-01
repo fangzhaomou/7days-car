@@ -290,7 +290,9 @@ private fun CarUiState.toRootShellSlice(): RootShellSlice = RootShellSlice(
 fun CarMusicRoot(
     viewModel: CarMusicViewModel,
     embeddedInLauncherLeft: Boolean = false,
+    embeddedLauncherOnRight: Boolean = false,
     externalNavRailProvided: Boolean = false,
+    showEmbeddedExploreMenuPill: Boolean = false,
     applyWindowInsets: Boolean = true,
     launcherLeftRailWidth: Dp = 0.dp,
     launcherRailExtraTopContent: (@Composable () -> Unit)? = null,
@@ -408,6 +410,9 @@ fun CarMusicRoot(
 
     val rootInsets = when {
         !applyWindowInsets -> WindowInsets(0, 0, 0, 0)
+        embeddedInLauncherLeft && embeddedLauncherOnRight ->
+            WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                .only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.End)
         embeddedInLauncherLeft && externalNavRailProvided && launcherLeftRailWidth <= 0.dp ->
             WindowInsets.systemBars.union(WindowInsets.displayCutout)
                 .only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)
@@ -794,9 +799,13 @@ fun CarMusicRoot(
                             // 汽水极简主页模式：仅在嵌入舞台叶子内订阅 uiState
                             val virtualWidthDp = stableWidthPx / scaledDensity
                             val hasLauncherRail = launcherLeftRailWidth > 0.dp
-                            val expandTopMenu = !hasLauncherRail && isWideCarScreen && !isPhoneLandscape && virtualWidthDp >= 1060f
-                            val hasUpdateBadge = shell.hasUpdateBadge
-                            val hideExplorePill = hasLauncherRail || externalNavRailProvided
+                            val expandTopMenu = !hasLauncherRail &&
+                                !showEmbeddedExploreMenuPill &&
+                                isWideCarScreen &&
+                                !isPhoneLandscape &&
+                                virtualWidthDp >= 1060f
+                            val hasUpdateBadge = if (showEmbeddedExploreMenuPill) false else shell.hasUpdateBadge
+                            val hideExplorePill = !showEmbeddedExploreMenuPill && (hasLauncherRail || externalNavRailProvided)
                             val embeddedNavConfig = remember(expandTopMenu, hasUpdateBadge, hideExplorePill, viewModel) {
                                 EmbeddedHomeNavConfig(
                                     expandTopMenu = expandTopMenu,
@@ -826,7 +835,7 @@ fun CarMusicRoot(
                                     )
                                 }
                             }
-                        } else if (isWideCarScreen) {
+                        } else if (isWideCarScreen && !showEmbeddedExploreMenuPill) {
                             // YesPlayMusic × Apple Music 极简双区架构：黑曜石贴边极窄侧栏 / 雾面磨砂悬浮圆角磨砂柱 + 右侧超宽幅主舞台
                             Row(modifier = Modifier.fillMaxSize()) {
                                 if (launcherLeftRailWidth <= 0.dp) {
@@ -928,12 +937,13 @@ fun CarMusicRoot(
                                     .imePadding(),
                             ) {
                                 Column(modifier = Modifier.fillMaxSize()) {
-                                    if (!externalNavRailProvided && launcherLeftRailWidth <= 0.dp) {
+                                    if ((!externalNavRailProvided || showEmbeddedExploreMenuPill) && launcherLeftRailWidth <= 0.dp) {
                                         Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                                             CompactTopNavBar(
                                                 activeTab = shell.activeTab,
                                                 session = session,
-                                                hasUpdateBadge = shell.hasUpdateBadge,
+                                                hasUpdateBadge = if (showEmbeddedExploreMenuPill) false else shell.hasUpdateBadge,
+                                                showAvatar = !showEmbeddedExploreMenuPill,
                                                 onSelectTab = viewModel::selectTab,
                                                 onOpenLoginDialog = viewModel::openLoginDialog,
                                             )

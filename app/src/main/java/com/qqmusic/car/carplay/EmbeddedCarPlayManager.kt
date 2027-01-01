@@ -1951,11 +1951,15 @@ object EmbeddedCarPlayManager {
     private fun handleIncomingLaneGuidance(lane: CarPlayLaneGuidanceUpdate) {
         if (!_state.value.config.syncNaviToHud) return
         if (lane.lanes.isNotEmpty()) {
-            val detail = lane.lanes.sortedBy { it.index }.joinToString(", ") { info ->
-                val mapped = CarPlayTbtMapper.mapLaneIconId(info)
+            val curManType = naviAssembler.currentSnapshot().appleManeuverType
+            val sorted = lane.lanes.sortedBy { it.index }
+            val mappedGroup = CarPlayTbtMapper.mapLaneGroupIconIds(sorted, maneuverType = curManType)
+            val detail = sorted.indices.joinToString(", ") { i ->
+                val info = sorted[i]
+                val mapped = mappedGroup.getOrNull(i) ?: -1
                 "#${info.index}(st=${info.status},ang=${info.angles},hi=${info.highlightAngle})->$mapped"
             }
-            appendLog("[HUD-Lane] 0x5204 idx=${lane.index} lanes=[$detail]")
+            appendLog("[HUD-Lane] 0x5204 idx=${lane.index} man=$curManType lanes=[$detail]")
         }
         val snap = naviAssembler.onLaneGuidanceUpdate(lane) ?: return
         dispatchHudSnapshot(snap)

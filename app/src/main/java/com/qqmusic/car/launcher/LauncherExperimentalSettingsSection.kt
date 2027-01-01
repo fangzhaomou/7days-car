@@ -3,6 +3,7 @@ package com.qqmusic.car.launcher
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -113,6 +116,7 @@ internal fun LauncherExperimentalSettingsContent(
 
     var homeEnabled by remember { mutableStateOf(LauncherModeController.isHomeComponentEnabled(context)) }
     var colorStyle by remember { mutableStateOf(LauncherModeController.getColorStyle(context)) }
+    var splitArrangement by remember { mutableStateOf(LauncherModeController.getSplitArrangement(context)) }
     var preferredMapSource by remember { mutableStateOf(LauncherModeController.getPreferredMapSource(context)) }
     var carPlayPackage by remember { mutableStateOf(LauncherModeController.getCarPlayPackageName(context)) }
     var carPlayLabel by remember { mutableStateOf(LauncherModeController.getCarPlayDisplayLabel(context)) }
@@ -122,6 +126,17 @@ internal fun LauncherExperimentalSettingsContent(
     var isSwitchingHome by remember { mutableStateOf(false) }
     var probeReport by remember { mutableStateOf<LauncherProbeReport?>(null) }
     var actionFeedback by remember { mutableStateOf("") }
+
+    DisposableEffect(context) {
+        val prefs = context.getSharedPreferences("qqmusic_car_launcher_exp", Context.MODE_PRIVATE)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            splitArrangement = LauncherModeController.getSplitArrangement(context)
+            colorStyle = LauncherModeController.getColorStyle(context)
+            preferredMapSource = LauncherModeController.getPreferredMapSource(context)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     val currentModeSummary = "三栏分屏 · 音乐与地图同屏"
     val innerPad = if (compact) 12.dp else 16.dp
@@ -477,6 +492,50 @@ internal fun LauncherExperimentalSettingsContent(
                 modifier = Modifier.padding(horizontal = innerPad),
             )
 
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(innerPad),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "三栏左右位置",
+                        color = CarColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "最左侧应用切换栏与设置始终贴主驾，也可直接点左栏 ⇄ 一键互换",
+                        color = CarColors.TextMuted,
+                        fontSize = 11.5.sp,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LauncherSplitArrangement.entries.forEach { arr ->
+                        LauncherSplitArrangementVisualCard(
+                            arrangement = arr,
+                            selected = splitArrangement == arr,
+                            accentColor = accentBlue,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                splitArrangement = arr
+                                LauncherModeController.setSplitArrangement(context, arr)
+                            },
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                color = spec.dividerFaint,
+                thickness = 0.75.dp,
+                modifier = Modifier.padding(horizontal = innerPad),
+            )
+
             SettingsSwitchRow(
                 icon = Icons.Rounded.Fullscreen,
                 iconColor = CarColors.TextSecondary,
@@ -787,6 +846,108 @@ private fun LauncherColorStyleVisualCard(
                     color = CarColors.TextMuted,
                     fontSize = 10.5.sp,
                     maxLines = 1,
+                )
+            }
+            if (selected) {
+                SettingsVisualCheckBadge(tint = accentColor)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LauncherSplitArrangementVisualCard(
+    arrangement: LauncherSplitArrangement,
+    selected: Boolean,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val spec = currentAppThemeSpec
+    val isLight = spec.isLight
+    val mapOnLeft = arrangement == LauncherSplitArrangement.MAP_LEFT_MUSIC_RIGHT
+    val railColor = if (isLight) Color(0xFF334155) else Color(0xFF475569)
+    val musicColor = if (isLight) Color(0xFFCBD5E1) else Color(0xFF2B3445)
+    val mapColor = if (selected) accentColor.copy(alpha = if (isLight) 0.78f else 0.85f) else accentColor.copy(alpha = 0.42f)
+
+    Surface(
+        shape = RoundedCornerShape(13.dp),
+        color = if (selected) accentColor.copy(alpha = if (isLight) 0.08f else 0.16f) else spec.glassFill,
+        border = BorderStroke(
+            width = if (selected) 1.6.dp else 0.85.dp,
+            color = if (selected) accentColor else spec.borderSubtle,
+        ),
+        modifier = modifier.tactileClickable(pressedScale = 0.97f, haptic = true, onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            // 迷你三栏结构示意图：最左窄栏常驻，地图与音乐按所选排列左右对调
+            Row(
+                modifier = Modifier
+                    .width(42.dp)
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (isLight) Color(0xFFF1F5F9) else Color(0xFF0E131D))
+                    .border(0.75.dp, spec.borderSubtle, RoundedCornerShape(7.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(railColor),
+                )
+                if (mapOnLeft) {
+                    Box(
+                        modifier = Modifier
+                            .weight(0.635f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(mapColor),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(0.365f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(musicColor),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .weight(0.365f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(musicColor),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(0.635f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(mapColor),
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+                Text(
+                    text = if (mapOnLeft) "左导航 · 右音乐" else "左音乐 · 右导航",
+                    color = if (selected) accentColor else CarColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Text(
+                    text = if (mapOnLeft) "地图/CarPlay 贴主驾" else "传统默认三栏排布",
+                    color = CarColors.TextMuted,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (selected) {

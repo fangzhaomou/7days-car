@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +24,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -61,6 +64,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SpaceDashboard
 import androidx.compose.material.icons.rounded.SurroundSound
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,10 +91,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription as semanticsContentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -240,8 +252,51 @@ internal fun resolveLauncherWindowGeometry(
     }
 }
 
+internal data class LauncherThreeColumnBounds(
+    val railWidthPx: Int,
+    val musicStartPx: Int,
+    val musicWidthPx: Int,
+    val mapStartPx: Int,
+    val mapWidthPx: Int,
+)
+
 /**
- * 桌面外壳窄状态切片：仅订阅桌面壳真正用到的 5 个低频字段，
+ * 计算三栏融合桌面像素级横向坐标：
+ * - 最左侧窄应用切换栏（[railWidthPx]）始终固定贴主驾左侧不动；
+ * - 地图 / 无线 CarPlay 宽度在左右互换前后恒定不变，确保 CarPlay 投屏比例与原车高德窗口零变形平滑平移；
+ * - 音乐区域与地图/CarPlay 区域按 [arrangement] 精确对调，严丝合缝铺满整屏。
+ */
+internal fun resolveThreeColumnPixelBounds(
+    totalWidthPx: Int,
+    musicPaneFraction: Float,
+    railWidthPx: Int,
+    arrangement: LauncherSplitArrangement,
+): LauncherThreeColumnBounds {
+    val safeTotal = totalWidthPx.coerceAtLeast(1)
+    val safeRail = railWidthPx.coerceIn(0, (safeTotal / 4).coerceAtLeast(1))
+    val combinedLeftPx = (safeTotal * musicPaneFraction).roundToInt().coerceAtLeast(safeRail + 200)
+    val mapWidthPx = (safeTotal - combinedLeftPx).coerceAtLeast(1)
+    val musicWidthPx = (safeTotal - safeRail - mapWidthPx).coerceAtLeast(1)
+    return when (arrangement) {
+        LauncherSplitArrangement.MUSIC_LEFT_MAP_RIGHT -> LauncherThreeColumnBounds(
+            railWidthPx = safeRail,
+            musicStartPx = safeRail,
+            musicWidthPx = musicWidthPx,
+            mapStartPx = safeRail + musicWidthPx,
+            mapWidthPx = mapWidthPx,
+        )
+        LauncherSplitArrangement.MAP_LEFT_MUSIC_RIGHT -> LauncherThreeColumnBounds(
+            railWidthPx = safeRail,
+            musicStartPx = safeRail + mapWidthPx,
+            musicWidthPx = musicWidthPx,
+            mapStartPx = safeRail,
+            mapWidthPx = mapWidthPx,
+        )
+    }
+}
+
+/**
+ * 桌面外壳窄状态切片：仅订阅桌面壳真正用到的低频字段，
  * 隔离 CarUiState 其余 100+ 字段（搜索、广场、评论、弹窗、加载态等），避免无关变化引发整棵桌面树重组。
  */
 @Immutable
@@ -251,6 +306,7 @@ private data class LauncherChromeUiSlice(
     val favoriteSongMids: Set<String>,
     val activeTab: CarTab,
     val homeLayoutMode: HomeLayoutMode,
+    val sodaDrawerExpanded: Boolean,
     val fullScreenLyricMode: Boolean,
     val hasUpdateBadge: Boolean,
     val showPerfOverlay: Boolean,
@@ -308,6 +364,7 @@ internal fun B1FeatherLauncherScreen(
             favoriteSongMids = snap.favoriteSongMids,
             activeTab = snap.activeTab,
             homeLayoutMode = snap.homeLayoutMode,
+            sodaDrawerExpanded = snap.sodaDrawerExpanded,
             fullScreenLyricMode = snap.fullScreenLyricMode,
             hasUpdateBadge = snap.availableUpdate != null,
             showPerfOverlay = snap.showPerfOverlay,
@@ -325,6 +382,7 @@ internal fun B1FeatherLauncherScreen(
                     favoriteSongMids = s.favoriteSongMids,
                     activeTab = s.activeTab,
                     homeLayoutMode = s.homeLayoutMode,
+                    sodaDrawerExpanded = s.sodaDrawerExpanded,
                     fullScreenLyricMode = s.fullScreenLyricMode,
                     hasUpdateBadge = s.availableUpdate != null,
                     showPerfOverlay = s.showPerfOverlay,
@@ -366,6 +424,7 @@ internal fun B1FeatherLauncherScreen(
     var cardViewMode by remember { mutableStateOf(LauncherModeController.getAudioCardViewMode(context)) }
     var cardDockPosition by remember { mutableStateOf(LauncherModeController.getAudioCardDockPosition(context)) }
     var colorStyle by remember { mutableStateOf(LauncherModeController.getColorStyle(context)) }
+    var splitArrangement by remember { mutableStateOf(LauncherModeController.getSplitArrangement(context)) }
     var preferredMapSource by remember { mutableStateOf(LauncherModeController.getPreferredMapSource(context)) }
     var carPlayPackage by remember { mutableStateOf(LauncherModeController.getCarPlayPackageName(context)) }
     var carPlayActivity by remember { mutableStateOf(LauncherModeController.getCarPlayActivityName(context)) }
@@ -480,6 +539,7 @@ internal fun B1FeatherLauncherScreen(
             cardViewMode = LauncherModeController.getAudioCardViewMode(context)
             cardDockPosition = LauncherModeController.getAudioCardDockPosition(context)
             colorStyle = LauncherModeController.getColorStyle(context)
+            splitArrangement = LauncherModeController.getSplitArrangement(context)
             val newPrefSource = LauncherModeController.getPreferredMapSource(context)
             val newCpPkg = LauncherModeController.getCarPlayPackageName(context)
             val newCpAct = LauncherModeController.getCarPlayActivityName(context)
@@ -715,14 +775,32 @@ internal fun B1FeatherLauncherScreen(
             val isCompactOverlay = splitGeo.useCompactTopNavAndCard
             val showThreeColumn = !isCompactOverlay
 
-            val leftCombinedWidthPx = if (showThreeColumn) {
-                (totalWidthPx * splitGeo.musicPaneFraction).roundToInt().coerceAtLeast(280)
-            } else {
-                0
+            val threeColBounds = remember(totalWidthPx, showThreeColumn, splitGeo, scaledDensity, splitArrangement) {
+                if (showThreeColumn) {
+                    val railPx = (splitGeo.railWidthDp * scaledDensity).roundToInt().coerceAtLeast(48)
+                    resolveThreeColumnPixelBounds(
+                        totalWidthPx = totalWidthPx,
+                        musicPaneFraction = splitGeo.musicPaneFraction,
+                        railWidthPx = railPx,
+                        arrangement = splitArrangement,
+                    )
+                } else {
+                    LauncherThreeColumnBounds(
+                        railWidthPx = 0,
+                        musicStartPx = 0,
+                        musicWidthPx = 0,
+                        mapStartPx = 0,
+                        mapWidthPx = totalWidthPx,
+                    )
+                }
             }
-            val mapStartPx = if (showThreeColumn) leftCombinedWidthPx else 0
-            val mapWidthPx = if (showThreeColumn) (totalWidthPx - leftCombinedWidthPx).coerceAtLeast(1) else totalWidthPx
+            val railWidthPx = threeColBounds.railWidthPx
+            val musicStartPx = threeColBounds.musicStartPx
+            val musicWidthPx = threeColBounds.musicWidthPx
+            val mapStartPx = threeColBounds.mapStartPx
+            val mapWidthPx = threeColBounds.mapWidthPx
             val mapWidthNativeDp = with(nativeDensity) { mapWidthPx.toDp() }
+            val isMapOnLeft = splitArrangement == LauncherSplitArrangement.MAP_LEFT_MUSIC_RIGHT
 
             // 统一压屏窗底部整屏滑升/滑落状态
             val allowFloatingMusicSheet = !showThreeColumn
@@ -789,6 +867,7 @@ internal fun B1FeatherLauncherScreen(
             // 仅在非三栏全屏地图模式下弹出浮层时才挂起分屏地图，避免三栏打开设置把右侧高德藏黑。
             val openEmbeddedCarPlaySettings = {
                 EmbeddedCarPlaySettingsNav.requestFocusCarPlaySettings()
+                viewModel.dismissLoginDialog()
                 if (showThreeColumn) {
                     viewModel.selectTab(CarTab.SETTINGS)
                 } else {
@@ -1075,13 +1154,17 @@ internal fun B1FeatherLauncherScreen(
                 }
             }
 
-            // 2. 大屏/横中屏（一体化左右三栏模式）
+            // 2. 大屏/横中屏（一体化三栏模式：最左侧固定全局应用切换栏 + 可左右互换的音乐舞台与地图/CarPlay 主视窗）
             if (showThreeColumn) {
-                val leftCombinedNativeDp = with(nativeDensity) { leftCombinedWidthPx.toDp() }
+                val railWidthNativeDp = with(nativeDensity) { railWidthPx.toDp() }
+                val musicWidthNativeDp = with(nativeDensity) { musicWidthPx.toDp() }
+
+                // 2a. 融合音乐舞台（随 splitArrangement 位于中左或最右侧；左上角统一展示精简「≡ 菜单」胶囊）
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .width(leftCombinedNativeDp)
+                        .width(musicWidthNativeDp)
+                        .offset { IntOffset(musicStartPx, 0) }
                         .clipToBounds()
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -1092,80 +1175,15 @@ internal fun B1FeatherLauncherScreen(
                     CarMusicRoot(
                         viewModel = viewModel,
                         embeddedInLauncherLeft = true,
+                        embeddedLauncherOnRight = isMapOnLeft,
                         externalNavRailProvided = true,
+                        showEmbeddedExploreMenuPill = true,
                         applyWindowInsets = true,
-                        launcherLeftRailWidth = splitGeo.railWidthDp.dp,
+                        launcherLeftRailWidth = 0.dp,
                         hostPerfOverlay = false,
-                        launcherRailExtraTopContent = {
-                            val canSwitchCarPlay = useEmbeddedCarPlay || carPlayTarget != null
-                            if (canSwitchCarPlay) {
-                                val isCompactRail = splitGeo.tier != LauncherWindowTier.LARGE_WIDE
-                                val railItemSize = if (isCompactRail) 36.dp else 42.dp
-                                val railIconSize = if (isCompactRail) 19.dp else 21.dp
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(if (isCompactRail) 4.dp else 6.dp),
-                                ) {
-                                    HorizontalDivider(
-                                        color = if (isLightDesktop) Color(0x180F172A) else Color.White.copy(alpha = 0.14f),
-                                        thickness = 0.75.dp,
-                                        modifier = Modifier
-                                            .padding(vertical = if (isCompactRail) 2.dp else 3.dp)
-                                            .width(if (isCompactRail) 20.dp else 24.dp),
-                                    )
-                                    if (nativeMapTarget != null) {
-                                        NavRailIconItem(
-                                            label = nativeMapTarget.displayLabel,
-                                            icon = Icons.Rounded.Map,
-                                            selected = activeMapSource == LauncherMapSource.NATIVE_MAP,
-                                            itemSize = railItemSize,
-                                            iconSize = railIconSize,
-                                            onClick = {
-                                                showCarPlayDevicePanel = false
-                                                activeMapSource = LauncherMapSource.NATIVE_MAP
-                                                manualForceOpenCarPlay = false
-                                                dismissedBannerEpoch = carPlayConnectedEpoch
-                                            },
-                                        )
-                                    }
-                                    NavRailIconItem(
-                                        label = if (useEmbeddedCarPlay) "CarPlay" else carPlayLabel,
-                                        icon = Icons.Rounded.DirectionsCar,
-                                        selected = activeMapSource == LauncherMapSource.CARPLAY,
-                                        showBadgeDot = isEffectiveCarPlayConnected,
-                                        itemSize = railItemSize,
-                                        iconSize = railIconSize,
-                                        onClick = {
-                                            if (activeMapSource == LauncherMapSource.CARPLAY && useEmbeddedCarPlay) {
-                                                val next = !showCarPlayDevicePanel
-                                                if (next) EmbeddedCarPlayManager.refreshBondedPhones()
-                                                showCarPlayDevicePanel = next
-                                            } else {
-                                                showCarPlayDevicePanel = false
-                                                triggerCarPlaySwitch()
-                                            }
-                                        },
-                                    )
-                                    if (useEmbeddedCarPlay && activeMapSource == LauncherMapSource.CARPLAY) {
-                                        NavRailIconItem(
-                                            label = "切换或断开设备",
-                                            icon = Icons.Rounded.SwapHoriz,
-                                            selected = showCarPlayDevicePanel,
-                                            itemSize = railItemSize,
-                                            iconSize = if (isCompactRail) 18.dp else 20.dp,
-                                            onClick = {
-                                                val next = !showCarPlayDevicePanel
-                                                if (next) EmbeddedCarPlayManager.refreshBondedPhones()
-                                                showCarPlayDevicePanel = next
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        },
                     )
 
-                    // 主屏 TaskOrganizer 模式下将首次确认连接后的 CarPlay 提示浮于左侧安全顶栏，避免被右侧原生高德窗口遮挡
+                    // 主屏 TaskOrganizer 模式下将首次确认连接后的 CarPlay 提示浮于音乐区顶栏，避免被原生高德系统窗口遮挡
                     CompositionLocalProvider(
                         LocalDensity provides adaptiveDensity,
                         LocalCarAdaptiveDensity provides adaptiveDensity,
@@ -1176,7 +1194,7 @@ internal fun B1FeatherLauncherScreen(
                             enter = fadeIn(tween(220)) + slideInVertically(tween(260)) { -it / 2 },
                             exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { -it / 2 },
                             modifier = Modifier
-                                .align(Alignment.TopEnd)
+                                .align(Alignment.TopCenter)
                                 .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
                                 .padding(top = 12.dp, start = 12.dp, end = 12.dp),
                         ) {
@@ -1191,6 +1209,124 @@ internal fun B1FeatherLauncherScreen(
                                 },
                             )
                         }
+                    }
+                }
+
+                // 2b. 最左侧 56dp 固定应用切换栏（贴主驾左手边不动：应用图标 + 左右换位 + 底部设置与账号）
+                val isSodaMode = ui.homeLayoutMode == HomeLayoutMode.SODA_IMMERSIVE
+                val isSettingsActive = if (isSodaMode) {
+                    ui.sodaDrawerExpanded && ui.activeTab == CarTab.SETTINGS
+                } else {
+                    !ui.fullScreenLyricMode && ui.activeTab == CarTab.SETTINGS
+                }
+                val isMusicExploreActive = if (isSodaMode) {
+                    ui.sodaDrawerExpanded && ui.activeTab != CarTab.SETTINGS
+                } else {
+                    !ui.fullScreenLyricMode && ui.activeTab != CarTab.SETTINGS
+                }
+                val railBackgroundColor = when (stageBackgroundOverride) {
+                    StageBackgroundOverride.FIXED_DARK -> DesktopFixedDarkColor
+                    StageBackgroundOverride.FIXED_LIGHT -> DesktopFixedLightColor
+                    StageBackgroundOverride.NONE -> if (isLightDesktop) Color(0xF0FFFFFF) else Color(0xCC0A0D12)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(railWidthNativeDp)
+                        .background(railBackgroundColor)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                ) {
+                    CompositionLocalProvider(
+                        LocalDensity provides adaptiveDensity,
+                        LocalCarAdaptiveDensity provides adaptiveDensity,
+                    ) {
+                        LauncherAppDockRail(
+                            isLight = isLightDesktop,
+                            isCompactRail = splitGeo.tier != LauncherWindowTier.LARGE_WIDE,
+                            canSwitchCarPlay = useEmbeddedCarPlay || carPlayTarget != null,
+                            isCarPlaySelected = activeMapSource == LauncherMapSource.CARPLAY,
+                            isCarPlayConnected = isEffectiveCarPlayConnected,
+                            hasNativeMap = nativeMapTarget != null,
+                            nativeMapLabel = nativeMapTarget?.displayLabel ?: "原车地图",
+                            isNativeMapSelected = activeMapSource == LauncherMapSource.NATIVE_MAP,
+                            isMusicPlaying = playback.isPlaying,
+                            isMusicExploreActive = isMusicExploreActive,
+                            isSwappedLayout = isMapOnLeft,
+                            isSettingsSelected = isSettingsActive,
+                            hasUpdateBadge = ui.hasUpdateBadge,
+                            session = session,
+                            onClickCarPlay = {
+                                if (activeMapSource == LauncherMapSource.CARPLAY && useEmbeddedCarPlay) {
+                                    val next = !showCarPlayDevicePanel
+                                    if (next) EmbeddedCarPlayManager.refreshBondedPhones()
+                                    showCarPlayDevicePanel = next
+                                } else {
+                                    showCarPlayDevicePanel = false
+                                    triggerCarPlaySwitch()
+                                }
+                            },
+                            onClickNativeMap = {
+                                showCarPlayDevicePanel = false
+                                activeMapSource = LauncherMapSource.NATIVE_MAP
+                                manualForceOpenCarPlay = false
+                                dismissedBannerEpoch = carPlayConnectedEpoch
+                            },
+                            onClickMusicApp = {
+                                showCarPlayDevicePanel = false
+                                viewModel.dismissLoginDialog()
+                                if (isSodaMode) {
+                                    if (ui.sodaDrawerExpanded) {
+                                        viewModel.closeSodaDrawer()
+                                    } else {
+                                        viewModel.openSodaDrawer(CarTab.DISCOVER)
+                                    }
+                                } else {
+                                    if (ui.fullScreenLyricMode) {
+                                        viewModel.toggleFullScreenLyric()
+                                    }
+                                    viewModel.selectTab(CarTab.DISCOVER)
+                                }
+                            },
+                            onClickNativeDesktop = {
+                                showCarPlayDevicePanel = false
+                                if (isPreviewMode) {
+                                    onExitPreview()
+                                } else if (!LauncherModeController.launchOriginalFlymeLauncher(context)) {
+                                    onExitPreview()
+                                }
+                            },
+                            onToggleSplitArrangement = {
+                                showCarPlayDevicePanel = false
+                                val next = splitArrangement.toggled()
+                                splitArrangement = next
+                                LauncherModeController.setSplitArrangement(context, next)
+                            },
+                            onClickSettings = {
+                                showCarPlayDevicePanel = false
+                                viewModel.dismissLoginDialog()
+                                if (isSodaMode) {
+                                    if (ui.sodaDrawerExpanded && ui.activeTab == CarTab.SETTINGS) {
+                                        viewModel.closeSodaDrawer()
+                                    } else {
+                                        viewModel.openSodaDrawer(CarTab.SETTINGS)
+                                    }
+                                } else {
+                                    if (ui.fullScreenLyricMode) {
+                                        viewModel.toggleFullScreenLyric()
+                                    }
+                                    viewModel.selectTab(CarTab.SETTINGS)
+                                }
+                            },
+                            onClickLogin = {
+                                showCarPlayDevicePanel = false
+                                viewModel.openLoginDialog()
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
                 }
             }
@@ -1672,6 +1808,461 @@ internal fun B1FeatherLauncherScreen(
                 }
             }
         }
+    }
+}
+
+/**
+ * 三栏融合桌面最左侧固定应用切换栏（贴主驾左手边不动）：
+ * - 上方：高辨识度圆角方形应用图标（无线 CarPlay / 原车高德地图 / 七天音乐 / 领克原生桌面）；
+ * - 中部：极淡短横分隔线 + 左右换位 (`⇄`) 快捷按钮（一键互换地图/CarPlay 与音乐区域）；
+ * - 底部：全局设置齿轮（带更新红点）+ 用户在线头像。
+ */
+@Composable
+private fun LauncherAppDockRail(
+    isLight: Boolean,
+    isCompactRail: Boolean,
+    canSwitchCarPlay: Boolean,
+    isCarPlaySelected: Boolean,
+    isCarPlayConnected: Boolean,
+    hasNativeMap: Boolean,
+    nativeMapLabel: String,
+    isNativeMapSelected: Boolean,
+    isMusicPlaying: Boolean,
+    isMusicExploreActive: Boolean,
+    isSwappedLayout: Boolean,
+    isSettingsSelected: Boolean,
+    hasUpdateBadge: Boolean,
+    session: SessionState,
+    onClickCarPlay: () -> Unit,
+    onClickNativeMap: () -> Unit,
+    onClickMusicApp: () -> Unit,
+    onClickNativeDesktop: () -> Unit,
+    onToggleSplitArrangement: () -> Unit,
+    onClickSettings: () -> Unit,
+    onClickLogin: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val railInsets = WindowInsets.systemBars
+        .union(WindowInsets.displayCutout)
+        .only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
+
+    BoxWithConstraints(modifier = modifier) {
+        val compactHeight = isCompactRail || maxHeight < 520.dp
+        val tileSize = if (compactHeight) 34.dp else 38.dp
+        val tileRadius = if (compactHeight) 10.dp else 11.dp
+        val iconBtnSize = if (compactHeight) 36.dp else 40.dp
+        val iconSize = if (compactHeight) 19.dp else 21.dp
+        val topSpacing = if (compactHeight) 8.dp else 11.dp
+        val bottomSpacing = if (compactHeight) 8.dp else 12.dp
+        val vPadding = if (compactHeight) 8.dp else 12.dp
+        val avatarOuterSize = if (compactHeight) 34.dp else 38.dp
+        val avatarInnerSize = if (compactHeight) 30.dp else 34.dp
+        val cutoutColor = if (isLight) DesktopFixedLightColor else DesktopFixedDarkColor
+        val dividerColor = if (isLight) Color(0x1F0F172A) else Color.White.copy(alpha = 0.14f)
+        val activeRingColor = if (isLight) Color(0xFF2563EB) else Color(0xFF93C5FD)
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(railInsets)
+                .padding(vertical = vPadding),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // 上半区：高辨识度应用切换图标 + 左右换位按钮
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(topSpacing),
+            ) {
+                if (canSwitchCarPlay) {
+                    LauncherAppDockTile(
+                        contentDescription = "无线 CarPlay",
+                        selected = isCarPlaySelected,
+                        showOnlineDot = isCarPlayConnected,
+                        tileSize = tileSize,
+                        cornerRadius = tileRadius,
+                        activeRingColor = activeRingColor,
+                        cutoutColor = cutoutColor,
+                        onClick = onClickCarPlay,
+                    ) {
+                        CarPlayAppTileArtwork(isLight = isLight)
+                    }
+                }
+
+                if (hasNativeMap) {
+                    LauncherAppDockTile(
+                        contentDescription = nativeMapLabel,
+                        selected = isNativeMapSelected,
+                        showOnlineDot = false,
+                        tileSize = tileSize,
+                        cornerRadius = tileRadius,
+                        activeRingColor = activeRingColor,
+                        cutoutColor = cutoutColor,
+                        onClick = onClickNativeMap,
+                    ) {
+                        AmapAppTileArtwork(isLight = isLight, cornerRadius = tileRadius)
+                    }
+                }
+
+                LauncherAppDockTile(
+                    contentDescription = "七天音乐",
+                    selected = isMusicExploreActive,
+                    showOnlineDot = false,
+                    tileSize = tileSize,
+                    cornerRadius = tileRadius,
+                    activeRingColor = if (isMusicPlaying && !isMusicExploreActive) {
+                        Color.White.copy(alpha = if (isLight) 0.45f else 0.72f)
+                    } else {
+                        activeRingColor
+                    },
+                    forceSubtleRing = isMusicPlaying && !isMusicExploreActive,
+                    cutoutColor = cutoutColor,
+                    onClick = onClickMusicApp,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF2563EB)),
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_app_brand_logo),
+                            contentDescription = "七天",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+
+                LauncherAppDockTile(
+                    contentDescription = "原车桌面",
+                    selected = false,
+                    showOnlineDot = false,
+                    tileSize = tileSize,
+                    cornerRadius = tileRadius,
+                    activeRingColor = activeRingColor,
+                    cutoutColor = cutoutColor,
+                    onClick = onClickNativeDesktop,
+                ) {
+                    NativeDesktopTileArtwork(isLight = isLight)
+                }
+
+                HorizontalDivider(
+                    color = dividerColor,
+                    thickness = 0.75.dp,
+                    modifier = Modifier
+                        .padding(vertical = 2.dp)
+                        .width(if (compactHeight) 20.dp else 24.dp),
+                )
+
+                // 左右换位快捷按钮（左地图/CarPlay ↔ 左音乐）
+                val swapShape = RoundedCornerShape(tileRadius)
+                val swapBg = when {
+                    isSwappedLayout && isLight -> Color(0x1E2563EB)
+                    isSwappedLayout -> Color(0x3060A5FA)
+                    isLight -> Color(0x0D0F172A)
+                    else -> Color.White.copy(alpha = 0.08f)
+                }
+                val swapBorder = when {
+                    isSwappedLayout && isLight -> Color(0x882563EB)
+                    isSwappedLayout -> Color(0x9993C5FD)
+                    isLight -> Color(0x180F172A)
+                    else -> Color.White.copy(alpha = 0.14f)
+                }
+                val swapTint = when {
+                    isSwappedLayout && isLight -> Color(0xFF1D4ED8)
+                    isSwappedLayout -> Color(0xFFE0F2FE)
+                    isLight -> Color(0xFF334155)
+                    else -> Color.White.copy(alpha = 0.84f)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(tileSize)
+                        .clip(swapShape)
+                        .background(swapBg)
+                        .border(if (isSwappedLayout) 1.25.dp else 0.75.dp, swapBorder, swapShape)
+                        .tactileClickable(pressedScale = 0.90f, haptic = true, onClick = onToggleSplitArrangement),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = "左右切换布局",
+                        tint = swapTint,
+                        modifier = Modifier.size(iconSize),
+                    )
+                }
+            }
+
+            // 底部：设置齿轮 + 账号头像（固定保留在最左侧主驾手边）
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(bottomSpacing),
+            ) {
+                NavRailIconItem(
+                    label = CarTab.SETTINGS.title,
+                    icon = Icons.Rounded.Settings,
+                    selected = isSettingsSelected,
+                    showBadgeDot = hasUpdateBadge,
+                    itemSize = iconBtnSize,
+                    iconSize = iconSize,
+                    onClick = onClickSettings,
+                )
+
+                Box(
+                    modifier = Modifier
+                        .size(avatarOuterSize)
+                        .tactileClickable(pressedScale = 0.92f, haptic = true, onClick = onClickLogin),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(avatarInnerSize)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    session.isLoggedIn -> CarColors.AccentGreenSoft
+                                    isLight -> Color(0x140F172A)
+                                    else -> Color(0xFF232936)
+                                },
+                            )
+                            .border(
+                                1.dp,
+                                if (session.isLoggedIn) {
+                                    Color.White.copy(alpha = if (isLight) 0.55f else 0.24f)
+                                } else if (isLight) {
+                                    Color(0x1A0F172A)
+                                } else {
+                                    Color.White.copy(alpha = 0.14f)
+                                },
+                                CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (session.avatarUrl.isNotBlank()) {
+                            CarCoverImage(
+                                url = session.avatarUrl,
+                                decodeSizeDp = avatarInnerSize,
+                                contentDescription = if (session.isLoggedIn) session.nickname.ifBlank { "账号管理" } else "登录",
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = "登录",
+                                tint = if (session.isLoggedIn) CarColors.AccentGreen else if (isLight) Color(0xFF64748B) else CarColors.TextMuted,
+                                modifier = Modifier.size(if (compactHeight) 16.dp else 18.dp),
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(if (compactHeight) 10.dp else 11.dp)
+                            .clip(CircleShape)
+                            .background(cutoutColor)
+                            .padding(1.75.dp)
+                            .clip(CircleShape)
+                            .background(if (session.isLoggedIn) CarColors.AccentGreen else CarColors.TextMuted),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LauncherAppDockTile(
+    contentDescription: String,
+    selected: Boolean,
+    showOnlineDot: Boolean,
+    tileSize: androidx.compose.ui.unit.Dp,
+    cornerRadius: androidx.compose.ui.unit.Dp,
+    activeRingColor: Color,
+    cutoutColor: Color,
+    forceSubtleRing: Boolean = false,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val tileShape = RoundedCornerShape(cornerRadius)
+    val outerSize = tileSize + 6.dp
+    val outerShape = RoundedCornerShape(cornerRadius + 3.dp)
+    Box(
+        modifier = Modifier
+            .size(outerSize)
+            .semantics {
+                this.semanticsContentDescription = contentDescription
+                this.role = Role.Button
+            }
+            .tactileClickable(pressedScale = 0.91f, haptic = true, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    when {
+                        selected -> Modifier.border(1.75.dp, activeRingColor, outerShape)
+                        forceSubtleRing -> Modifier.border(1.dp, activeRingColor, outerShape)
+                        else -> Modifier
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(tileSize)
+                    .clip(tileShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                content()
+            }
+        }
+        if (showOnlineDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(cutoutColor)
+                    .padding(1.75.dp)
+                    .clip(CircleShape)
+                    .background(CarColors.AccentGreen),
+            )
+        }
+    }
+}
+
+/** 无线 CarPlay 精致圆角应用图标（经典炭黑底 + 白色 C 弧与居中播放三角徽标）。 */
+@Composable
+private fun CarPlayAppTileArtwork(isLight: Boolean) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = if (isLight) {
+                        listOf(Color(0xFF1F2937), Color(0xFF0F172A))
+                    } else {
+                        listOf(Color(0xFF232A38), Color(0xFF111622))
+                    },
+                ),
+            ),
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val radius = minOf(w, h) * 0.31f
+            val strokePx = minOf(w, h) * 0.072f
+            // 外圈 C 形环（右侧开口）
+            drawArc(
+                color = Color.White.copy(alpha = 0.94f),
+                startAngle = 38f,
+                sweepAngle = 284f,
+                useCenter = false,
+                topLeft = Offset(cx - radius, cy - radius),
+                size = Size(radius * 2f, radius * 2f),
+                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+            // 居中播放三角形
+            val triR = radius * 0.48f
+            val triPath = Path().apply {
+                moveTo(cx - triR * 0.55f, cy - triR * 0.85f)
+                lineTo(cx + triR * 0.95f, cy)
+                lineTo(cx - triR * 0.55f, cy + triR * 0.85f)
+                close()
+            }
+            drawPath(path = triPath, color = Color.White)
+        }
+    }
+}
+
+/** 原车高德地图精致圆角应用图标（清爽白蓝底 + 经典天蓝渐变导航箭头，昼间纯白底自带微描边防融底）。 */
+@Composable
+private fun AmapAppTileArtwork(isLight: Boolean, cornerRadius: androidx.compose.ui.unit.Dp) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFFF8FBFF), Color(0xFFE0F2FE)),
+                ),
+            )
+            .border(
+                width = 0.75.dp,
+                color = if (isLight) Color(0x260F172A) else Color.White.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(cornerRadius),
+            ),
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            // 淡蓝底路网斜带装饰
+            val roadPath = Path().apply {
+                moveTo(0f, h * 0.72f)
+                lineTo(w * 0.72f, 0f)
+                lineTo(w, 0f)
+                lineTo(w, h * 0.24f)
+                lineTo(w * 0.24f, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(path = roadPath, color = Color(0xFFBAE6FD).copy(alpha = 0.55f))
+
+            // 居中天蓝渐变倾斜导航指针
+            val arrow = Path().apply {
+                moveTo(w * 0.78f, h * 0.22f)
+                lineTo(w * 0.20f, h * 0.48f)
+                lineTo(w * 0.47f, h * 0.54f)
+                lineTo(w * 0.54f, h * 0.80f)
+                close()
+            }
+            drawPath(
+                path = arrow,
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF38BDF8), Color(0xFF2563EB)),
+                    start = Offset(w * 0.2f, h * 0.2f),
+                    end = Offset(w * 0.8f, h * 0.8f),
+                ),
+            )
+            // 指针右侧微亮折面高光
+            val facet = Path().apply {
+                moveTo(w * 0.78f, h * 0.22f)
+                lineTo(w * 0.47f, h * 0.54f)
+                lineTo(w * 0.54f, h * 0.80f)
+                close()
+            }
+            drawPath(path = facet, color = Color(0xFF1D4ED8).copy(alpha = 0.35f))
+        }
+    }
+}
+
+/** 领克原生桌面快捷应用图标（深靛蓝/冰蓝微渐变圆角底 + 现代双格桌面标志）。 */
+@Composable
+private fun NativeDesktopTileArtwork(isLight: Boolean) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = if (isLight) {
+                        listOf(Color(0xFF3B82F6), Color(0xFF4F46E5))
+                    } else {
+                        listOf(Color(0xFF2D3B5E), Color(0xFF1B2438))
+                    },
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.SpaceDashboard,
+            contentDescription = "原车桌面",
+            tint = Color.White.copy(alpha = 0.94f),
+            modifier = Modifier.fillMaxSize(0.56f),
+        )
     }
 }
 

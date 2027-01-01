@@ -20,7 +20,10 @@ object CarPlayTbtMapper {
     private const val DISTANCE_100KM = 100_000
     private const val DISTANCE_9999KM = 9_999_000
 
-    /** 领克原厂 `XSFNaviService`（`BaiduMapEventProcessor`）可变车道图标 ID (`nsdk_ic_lane_variable`)。 */
+    /** 领克 08 原厂高德 `LaneInfoResUtil` 暗色可变车道图标 ID (`"23" -> 55`)。 */
+    const val LANE_ICON_VARIABLE_DIM = 55
+
+    /** 领克 08 原厂高德 `LaneInfoResUtil` 高亮可变车道图标 ID (`"Z2323" -> 62`)。 */
     const val LANE_ICON_VARIABLE = 62
 
     /**
@@ -85,7 +88,11 @@ object CarPlayTbtMapper {
     )
 
     /**
-     * 领克标准 57 项车道线箭头组合表：Key = `0[L][L*][R][R*][F][F*][U][U*]`（对齐 `XSFNaviService` `BaiduMapEventProcessor`）。
+     * 领克 08 原厂高德 `LaneInfoResUtil` 100% 实测支持的车道箭头白名单表：
+     * Key = `0[L][L*][R][R*][F][F*][U][U*]`。
+     * 注意：领克 08 原厂高德与 AR-HUD/仪表固件仅使用「全暗」或「单向高亮」ID，
+     * 严格剔除 `XSFNaviService` 百度扩展的多向全高亮 ID（`17/19/21/22/24/26/27/56/58/59`）与四向 ID（`90..94`），
+     * 防止 Master 芯片图标表缺失或错位映射导致 HUD 高亮车道标错。
      */
     private val LANE_ICON_TABLE: Map<String, Int> = mapOf(
         // 单向
@@ -93,21 +100,31 @@ object CarPlayTbtMapper {
         "000110000" to 18, "000100000" to 3, // 右转
         "000001100" to 15, "000001000" to 0, // 直行
         "000000011" to 20, "000000010" to 5, // 掉头
-        // 两向组合
-        "010001000" to 2, "011001100" to 17, "011001000" to 31, "010001100" to 30, // 左+直
-        "000101000" to 4, "000111100" to 19, "000111000" to 33, "000101100" to 32, // 右+直
-        "010100000" to 6, "011110000" to 21, "011100000" to 34, "010110000" to 35, // 左+右
-        "010000010" to 11, "011000011" to 26, "011000010" to 43, "010000011" to 44, // 左+掉头
-        "000100010" to 50, "000110011" to 27, "000110010" to 74, "000100011" to 75, // 右+掉头
-        "000001010" to 9, "000001111" to 24, "000001110" to 39, "000001011" to 40, // 直+掉头
-        // 三向组合
-        "010101000" to 7, "011111100" to 22, "011101000" to 37, "010111000" to 38, "010101100" to 36, // 左+右+直
-        "010100010" to 51, "011110011" to 58, "011100010" to 76, "010110010" to 77, "010100011" to 78, // 左+右+掉头
-        "010001010" to 49, "011001111" to 56, "011001010" to 72, "010001110" to 71, "010001011" to 73, // 左+直+掉头
-        "000101010" to 52, "000111111" to 59, "000111010" to 80, "000101110" to 79, "000101011" to 81, // 右+直+掉头
-        // 四向组合
-        "010101010" to 91, "011101010" to 92, "010111010" to 93, "010101110" to 94, "010101011" to 90,
+        // 两向组合（严格对齐 LaneInfoResUtil：全暗 + 单向高亮）
+        "010001000" to 2, "011001000" to 31, "010001100" to 30, // 左+直
+        "000101000" to 4, "000111000" to 33, "000101100" to 32, // 右+直
+        "010100000" to 6, "011100000" to 34, "010110000" to 35, // 左+右
+        "010000010" to 11, "011000010" to 43, "010000011" to 44, // 左+掉头
+        "000100010" to 50, "000110010" to 74, "000100011" to 75, // 右+掉头
+        "000001010" to 9, "000001110" to 39, "000001011" to 40, // 直+掉头
+        // 三向组合（严格对齐 LaneInfoResUtil：全暗 + 单向高亮）
+        "010101000" to 7, "011101000" to 37, "010111000" to 38, "010101100" to 36, // 左+右+直
+        "010100010" to 51, "011100010" to 76, "010110010" to 77, "010100011" to 78, // 左+右+掉头
+        "010001010" to 49, "011001010" to 72, "010001110" to 71, "010001011" to 73, // 左+直+掉头
+        "000101010" to 52, "000111010" to 80, "000101110" to 79, "000101011" to 81, // 右+直+掉头
     )
+
+    /**
+     * 将 Apple `ManeuverType (0..53)` 归类为主转向方向（`'F'` / `'L'` / `'R'` / `'U'`），
+     * 用于在复合车道未单独给出 `highlightAngle` 时，结合当前路口转向动作精准选定唯一高亮箭头。
+     */
+    fun preferredDirectionForManeuver(maneuverType: Int): Char? = when (maneuverType) {
+        0, 3, 5, 11 -> 'F'
+        1, 13, 20, 22, 24, 47, 49, 52 -> 'L'
+        2, 14, 21, 23, 25, 48, 50, 53 -> 'R'
+        4, 18, 19, 26 -> 'U'
+        else -> null
+    }
 
     /**
      * 将 Apple `ManeuverType (0..53)` 映射为领克 AR-HUD / 仪表盘转向图标 ID。
@@ -121,19 +138,20 @@ object CarPlayTbtMapper {
     }
 
     /**
-     * 将单条 Apple iAP2 车道信息（方向角度列表 + 高亮角度 + 状态）转换为领克仪表/HUD 车道箭头图标 ID。
+     * 将单条 Apple iAP2 车道信息（方向角度列表 + 高亮角度 + 状态）转换为领克 08 原厂白名单车道箭头图标 ID。
+     * @param maneuverType 当前路口 Apple `ManeuverType`（可选），用于复合车道缺省 `highlightAngle` 时推算单一高亮方向。
+     * @param treatGoodAsRecommended 是否将 `status == 1 (Good)` 视为高亮推荐（整组同时存在 `Preferred (2)` 时应传 `false`，仅保留带显式高亮角或 `Preferred` 车道标亮）。
      * 返回 `-1` 表示该车道无有效方向角度。
      */
-    fun mapLaneIconId(lane: CarPlayLaneInfo): Int {
+    fun mapLaneIconId(
+        lane: CarPlayLaneInfo,
+        maneuverType: Int = -1,
+        treatGoodAsRecommended: Boolean = true,
+    ): Int {
         var hasLeft = false
         var hasRight = false
         var hasFront = false
         var hasUturn = false
-
-        var brightLeft = false
-        var brightRight = false
-        var brightFront = false
-        var brightUturn = false
 
         fun classifyAngle(angleDeg: Int): Char {
             val norm = normalizeSignedAngle(angleDeg)
@@ -167,62 +185,101 @@ object CarPlayTbtMapper {
             }
         }
 
-        val isRecommended = lane.status == 1 ||
-            lane.status == 2 ||
-            (lane.status == CarPlayLaneInfo.STATUS_UNSPECIFIED && validHighlight != null)
-        if (isRecommended) {
+        val isRecommended = when (lane.status) {
+            2 -> true
+            1 -> treatGoodAsRecommended || validHighlight != null
+            CarPlayLaneInfo.STATUS_UNSPECIFIED -> validHighlight != null
+            else -> false // 0 = NotGood 明确非推荐
+        }
+
+        // 决定唯一高亮方向（领克 08 原厂高德表全部为单向高亮，绝不输出多向同时高亮的百度扩展 ID）
+        val highlightDir: Char? = if (isRecommended) {
             if (validHighlight != null) {
-                when (classifyAngle(validHighlight)) {
-                    'L' -> {
-                        hasLeft = true
-                        brightLeft = true
-                    }
-                    'R' -> {
-                        hasRight = true
-                        brightRight = true
-                    }
-                    'F' -> {
-                        hasFront = true
-                        brightFront = true
-                    }
-                    'U' -> {
-                        hasUturn = true
-                        brightUturn = true
-                    }
+                val dir = classifyAngle(validHighlight)
+                when (dir) {
+                    'L' -> hasLeft = true
+                    'R' -> hasRight = true
+                    'F' -> hasFront = true
+                    'U' -> hasUturn = true
                 }
+                dir
             } else {
-                // 未单独指定高亮角度但标记为推荐车道：高亮该车道所有允许方向
-                brightLeft = hasLeft
-                brightRight = hasRight
-                brightFront = hasFront
-                brightUturn = hasUturn
+                val preferred = preferredDirectionForManeuver(maneuverType)
+                val matchesPreferred = when (preferred) {
+                    'L' -> hasLeft
+                    'R' -> hasRight
+                    'F' -> hasFront
+                    'U' -> hasUturn
+                    else -> false
+                }
+                when {
+                    matchesPreferred -> preferred
+                    hasFront -> 'F'
+                    hasLeft -> 'L'
+                    hasRight -> 'R'
+                    hasUturn -> 'U'
+                    else -> null
+                }
+            }
+        } else {
+            null
+        }
+
+        // 领克 08 原厂高德表无四向 (L+R+F+U) 切图：优先降级为包含高亮方向的合法三向组合
+        if (hasLeft && hasRight && hasFront && hasUturn) {
+            if (highlightDir == 'U') {
+                hasRight = false // 降级为 左+直+掉头 (49/73)
+            } else {
+                hasUturn = false // 降级为 左+右+直 (7/36/37/38)
             }
         }
+
+        val brightLeft = highlightDir == 'L' && hasLeft
+        val brightRight = highlightDir == 'R' && hasRight
+        val brightFront = highlightDir == 'F' && hasFront
+        val brightUturn = highlightDir == 'U' && hasUturn
 
         val key = buildLaneKey(hasLeft, brightLeft, hasRight, brightRight, hasFront, brightFront, hasUturn, brightUturn)
         LANE_ICON_TABLE[key]?.let { return it }
 
-        // 兜底：若出现多方向部分高亮不在组合表中，退化为全部高亮或全暗
-        if (brightLeft || brightRight || brightFront || brightUturn) {
-            val allBrightKey = buildLaneKey(hasLeft, hasLeft, hasRight, hasRight, hasFront, hasFront, hasUturn, hasUturn)
-            LANE_ICON_TABLE[allBrightKey]?.let { return it }
-        }
         val dimKey = buildLaneKey(hasLeft, false, hasRight, false, hasFront, false, hasUturn, false)
         return LANE_ICON_TABLE[dimKey] ?: if (isRecommended) 15 else 0
     }
 
     /**
-     * 将一整组 `0x5204` 车道按槽位索引映射为领克仪表/HUD 车道图标 ID 列表：
+     * 将一整组 `0x5204` 车道按槽位索引映射为领克 08 原厂白名单车道图标 ID 列表：
+     * - 同组同时出现 `Preferred (2)` 与 `Good (1)` 时，仅高亮 `Preferred (2)` 及带显式高亮角的车道，
+     *   避免把次优可通行车道误标成亮白色；若全组无 `Preferred (2)`，则 `Good (1)` 正常标亮；
      * - 若整组无任何有效方向角度，返回空列表隐藏车道；
      * - 若组内已有有效方向车道，但个别槽位无角度（典型如高德 CarPlay 5 车道中的可变车道），
-     *   使用领克原厂可变车道图标 [LANE_ICON_VARIABLE] (`62`) 原位占位，严格保证总车道数与左右槽位不错位、也不把整组车道误抹空。
+     *   按该槽位是否推荐区分领克原厂高亮可变车道 (`62`) 与暗色可变车道 (`55`) 原位占位，严格保证总车道数与左右槽位不错位。
      */
-    fun mapLaneGroupIconIds(lanes: List<CarPlayLaneInfo>): List<Int> {
+    fun mapLaneGroupIconIds(
+        lanes: List<CarPlayLaneInfo>,
+        maneuverType: Int = -1,
+    ): List<Int> {
         if (lanes.isEmpty()) return emptyList()
         val sorted = lanes.sortedBy { it.index }
-        val raw = sorted.map { mapLaneIconId(it) }
+        val hasPreferred = sorted.any { it.status == 2 }
+        val treatGoodAsRecommended = !hasPreferred
+        val raw = sorted.map { lane ->
+            mapLaneIconId(
+                lane = lane,
+                maneuverType = maneuverType,
+                treatGoodAsRecommended = treatGoodAsRecommended,
+            )
+        }
         if (raw.all { it < 0 }) return emptyList()
-        return raw.map { id -> if (id >= 0) id else LANE_ICON_VARIABLE }
+        return sorted.indices.map { i ->
+            val id = raw[i]
+            if (id >= 0) {
+                id
+            } else {
+                val lane = sorted[i]
+                val variableRecommended = lane.status == 2 || (lane.status == 1 && treatGoodAsRecommended)
+                if (variableRecommended) LANE_ICON_VARIABLE else LANE_ICON_VARIABLE_DIM
+            }
+        }
     }
 
     private fun buildLaneKey(

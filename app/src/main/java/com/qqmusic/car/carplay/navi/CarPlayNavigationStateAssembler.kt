@@ -27,6 +27,7 @@ class CarPlayNavigationStateAssembler(
     private var lastResolvedManeuverIndex: Int = -1
     private var currentLaneGuidanceIndex: Int = -1
     private var laneGuidanceShownInApp: Boolean? = null
+    private var pendingManeuverJumpClear: Boolean = false
     private var sourceName: String = ""
 
     private val maneuvers = LinkedHashMap<Int, CarPlayManeuverUpdate>()
@@ -75,6 +76,7 @@ class CarPlayNavigationStateAssembler(
         }
         update.distanceRemainingMeters?.let { distanceRemainingMeters = it }
 
+        val prevDistanceToNextMeters = distanceToNextManeuverMeters
         // 防止只更新米数时被旧帧的 displayString/displayUnit 覆盖造成距离卡死
         if (update.distanceToNextManeuverMeters != null) {
             distanceToNextManeuverMeters = update.distanceToNextManeuverMeters
@@ -96,17 +98,32 @@ class CarPlayNavigationStateAssembler(
         }
         val maneuverChanged = prevManeuverIndex >= 0 && currentManeuverIndex != prevManeuverIndex
 
-        // 精准处理车道显隐与跨路口切换，避免误清正常车道或粘连上一路口旧车道：
-        // 1) laneGuidanceTotalCount == 0 或 laneGuidanceShownInApp == false：明确撤下旧车道；
-        // 2) 收到显式 currentLaneGuidanceIndex：更新并恢复显示；
-        // 3) 仅当真的切换转向动作 (maneuverChanged)、偏航/加载重算、或本帧明确携带 laneGuidanceTotalCount 元数据却省略索引时，
-        //    才清空旧车道；普通路名/来源/同状态增量帧绝不误清正在显示的车道！
+        // 精准处理车道生命周期，防止“刚出现就秒消失”与“过完大路口长期粘连”两个极端：
+        // 1) laneGuidanceTotalCount == 0 或偏航/加载重算：明确清空车道与索引；
+        // 2) 收到显式 currentLaneGuidanceIndex：更新索引（遵循同帧 shownInApp，未带则自动恢复显示）；
+        // 3) laneGuidanceTotalCount > 0 但省略 currentLaneGuidanceIndex 属于 iAP2 常规增量帧，绝不误清正在显示的车道！
+        // 4) 驶过旧路口判定：仅当确实切换转向动作（含先切动作、后报距离的两帧拆分）且距离跃升 >150m 且未续订车道时，
+        //    立刻撤下上一路口的旧车道（优先级高于沿用的 shownInApp=true）；同动作内的普通增量/定位纠偏绝不误清；
+        // 5) 其余情况收到 laneGuidanceShownInApp == false 时隐藏展示但保留索引，切回 true 时秒恢复。
         val isReroutingOrLoading = update.guidanceState == CarPlayRouteGuidanceState.REROUTING ||
             update.guidanceState == CarPlayRouteGuidanceState.LOADING ||
             update.guidanceState == CarPlayRouteGuidanceState.LOCATING
-        val laneMetadataOmittedCurrentIndex = update.laneGuidanceTotalCount != null &&
-            update.laneGuidanceTotalCount > 0 &&
-            update.currentLaneGuidanceIndex == null
+        val distDeltaMeters = if (prevDistanceToNextMeters >= 0L && update.distanceToNextManeuverMeters != null) {
+            update.distanceToNextManeuverMeters - prevDistanceToNextMeters
+        } else {
+            null
+        }
+        val passedJunctionOnManeuverChange = (maneuverChanged || pendingManeuverJumpClear) &&
+            distDeltaMeters != null &&
+            distDeltaMeters > MANEUVER_JUMP_CLEAR_THRESHOLD_METERS
+
+        if (update.currentLaneGuidanceIndex != null || update.laneGuidanceTotalCount == 0 || isReroutingOrLoading) {
+            pendingManeuverJumpClear = false
+        } else if (maneuverChanged && update.distanceToNextManeuverMeters == null) {
+            pendingManeuverJumpClear = true
+        } else if (update.distanceToNextManeuverMeters != null) {
+            pendingManeuverJumpClear = false
+        }
 
         when {
             update.laneGuidanceTotalCount == 0 -> {
@@ -114,24 +131,27 @@ class CarPlayNavigationStateAssembler(
                 laneGuidanceShownInApp = false
                 laneGuidances.clear()
             }
-            update.laneGuidanceShownInApp == false -> {
+            isReroutingOrLoading -> {
                 currentLaneGuidanceIndex = -1
                 laneGuidanceShownInApp = false
             }
             update.currentLaneGuidanceIndex != null -> {
                 currentLaneGuidanceIndex = update.currentLaneGuidanceIndex
-                if (update.laneGuidanceShownInApp != null) {
-                    laneGuidanceShownInApp = update.laneGuidanceShownInApp
-                } else if (laneGuidanceShownInApp == false) {
-                    laneGuidanceShownInApp = null
+                laneGuidanceShownInApp = when (update.laneGuidanceShownInApp) {
+                    false -> false
+                    true -> true
+                    null -> if (laneGuidanceShownInApp == false) null else laneGuidanceShownInApp
                 }
             }
-            maneuverChanged || isReroutingOrLoading || laneMetadataOmittedCurrentIndex -> {
+            passedJunctionOnManeuverChange -> {
                 currentLaneGuidanceIndex = -1
                 laneGuidanceShownInApp = false
             }
-            update.laneGuidanceShownInApp != null -> {
-                laneGuidanceShownInApp = update.laneGuidanceShownInApp
+            update.laneGuidanceShownInApp == false -> {
+                laneGuidanceShownInApp = false
+            }
+            update.laneGuidanceShownInApp == true -> {
+                laneGuidanceShownInApp = true
             }
         }
         update.sourceName?.let { sourceName = it }
@@ -171,10 +191,16 @@ class CarPlayNavigationStateAssembler(
     fun onLaneGuidanceUpdate(laneGuidance: CarPlayLaneGuidanceUpdate): CarPlayHudSnapshot? = synchronized(lock) {
         if (laneGuidance.index < 0) return null
         if (laneGuidance.index == 0) {
+            // 预推下一段索引 0 时，保留当前正在展示的非 0 索引缓存，防止下一秒距离更新瞬间把车道打空
+            val activeKey = currentLaneGuidanceIndex
+            val activeCached = if (activeKey > 0) laneGuidances[activeKey] else null
             laneGuidances.clear()
+            if (activeCached != null) {
+                laneGuidances[activeKey] = activeCached
+            }
         }
         if (laneGuidances.size >= MAX_CACHED_ITEMS && !laneGuidances.containsKey(laneGuidance.index)) {
-            val oldest = laneGuidances.keys.firstOrNull()
+            val oldest = laneGuidances.keys.firstOrNull { it != currentLaneGuidanceIndex } ?: laneGuidances.keys.firstOrNull()
             if (oldest != null) laneGuidances.remove(oldest)
         }
         laneGuidances[laneGuidance.index] = laneGuidance
@@ -261,12 +287,15 @@ class CarPlayNavigationStateAssembler(
         val remainMeters = distanceRemainingMeters.coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val etaStr = CarPlayTbtMapper.formatNaviEtaString(remainSec, nowMillis = nowMs)
 
-        // 严格尊重 laneGuidanceShownInApp == false；混合车道中若有无角度可变车道槽位，由 mapLaneGroupIconIds 原位填 62 保持槽位对齐
+        // 严格尊重 laneGuidanceShownInApp == false；混合车道结合当前转向动作映射为领克 08 原厂单向高亮白名单 ID
         val allowShowLane = laneGuidanceShownInApp != false
         val laneArrows = if (currentLaneGuidanceIndex >= 0 && allowShowLane) {
             val laneUpdate = laneGuidances[currentLaneGuidanceIndex]
             if (laneUpdate != null && laneUpdate.lanes.isNotEmpty()) {
-                CarPlayTbtMapper.mapLaneGroupIconIds(laneUpdate.lanes)
+                CarPlayTbtMapper.mapLaneGroupIconIds(
+                    lanes = laneUpdate.lanes,
+                    maneuverType = maneuver?.maneuverType ?: -1,
+                )
             } else {
                 emptyList()
             }
@@ -311,6 +340,7 @@ class CarPlayNavigationStateAssembler(
         lastResolvedManeuverIndex = -1
         currentLaneGuidanceIndex = -1
         laneGuidanceShownInApp = null
+        pendingManeuverJumpClear = false
         sourceName = ""
         maneuvers.clear()
         laneGuidances.clear()
@@ -318,5 +348,7 @@ class CarPlayNavigationStateAssembler(
 
     companion object {
         private const val MAX_CACHED_ITEMS = 64
+        /** 切换转向动作且到下一转向距离跃升超过该阈值（米）时，判定已驶过旧路口并主动撤下陈旧车道。 */
+        private const val MANEUVER_JUMP_CLEAR_THRESHOLD_METERS = 150L
     }
 }
