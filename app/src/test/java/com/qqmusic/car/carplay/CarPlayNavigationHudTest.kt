@@ -15,11 +15,16 @@ import com.qqmusic.car.carplay.navi.CarPlayTbtMapper
 import com.qqmusic.car.carplay.navi.ClusterDisplayTarget
 import com.qqmusic.car.carplay.navi.ClusterMapUrlMode
 import com.qqmusic.car.carplay.navi.HudNaviCardStyle
+import com.qqmusic.car.carplay.navi.HudVhalPushPlanner
+import com.qqmusic.car.carplay.navi.LynkHudBridgeContract
 import com.qqmusic.car.carplay.navi.LynkIpcpNaviProto
+import com.qqmusic.car.carplay.navi.SerialConflatedWorker
 import com.qqmusic.car.carplay.protocol.BinaryPlist
 import com.qqmusic.car.carplay.rtsp.CarPlayEventChannel
 import com.qqmusic.car.carplay.rtsp.CarPlayInfoBuilder
 import com.qqmusic.car.carplay.rtsp.DisplayPreset
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +33,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class CarPlayNavigationHudTest {
 
@@ -784,7 +793,22 @@ class CarPlayNavigationHudTest {
             CarPlayTbtMapper.mapLaneGroupIconIds(goodOnlyLanes, maneuverType = 3),
         )
 
-        // 5. 穷举全部 15 种非空方向子集 × 4 种状态 × 5 种高亮角 × 5 种转向动作：100% 落在领克原厂高德白名单，绝无百度扩展 ID
+        // 5. 穷举全部 15 种非空方向子集 × 4 种状态 × 5 种高亮角 × 5 种转向动作：
+        //    不仅 100% 落在领克原厂高德白名单、绝无百度扩展 ID，更逐一断言输出的高亮方向与导航意图严格一致！
+        val brightDirOfId: Map<Int, Char?> = mapOf(
+            0 to null, 1 to null, 2 to null, 3 to null, 4 to null, 5 to null, 6 to null, 7 to null,
+            9 to null, 11 to null, 49 to null, 50 to null, 51 to null, 52 to null,
+            15 to 'F', 30 to 'F', 32 to 'F', 39 to 'F', 36 to 'F', 71 to 'F', 79 to 'F',
+            16 to 'L', 31 to 'L', 34 to 'L', 43 to 'L', 37 to 'L', 76 to 'L', 72 to 'L',
+            18 to 'R', 33 to 'R', 35 to 'R', 74 to 'R', 38 to 'R', 77 to 'R', 80 to 'R',
+            20 to 'U', 44 to 'U', 75 to 'U', 40 to 'U', 78 to 'U', 73 to 'U', 81 to 'U',
+        )
+        fun angleDir(deg: Int): Char = when (deg) {
+            0 -> 'F'
+            -90 -> 'L'
+            90 -> 'R'
+            else -> 'U'
+        }
         val dirs = listOf(-90, 90, 0, 180)
         val statuses = listOf(CarPlayLaneInfo.STATUS_UNSPECIFIED, 0, 1, 2)
         val highlights = listOf<Int?>(null, -90, 90, 0, 180)
@@ -800,6 +824,30 @@ class CarPlayNavigationHudTest {
                         )
                         assertFalse("禁止输出领克 08 原厂高德不支持的百度扩展 ID: $id", id in forbiddenBaiduIds)
                         assertTrue("映射输出 $id 必须属于领克 08 原厂高德白名单", id in lynkOemWhitelist)
+
+                        val availableDirs = buildSet {
+                            angs.forEach { add(angleDir(it)) }
+                            if (hi != null) add(angleDir(hi))
+                        }
+                        val recommended = when (st) {
+                            2, 1 -> true
+                            CarPlayLaneInfo.STATUS_UNSPECIFIED -> hi != null
+                            else -> false
+                        }
+                        val expectedBright: Char? = when {
+                            !recommended -> null
+                            hi != null -> angleDir(hi)
+                            availableDirs.size == 1 -> availableDirs.single()
+                            else -> {
+                                val pref = CarPlayTbtMapper.preferredDirectionForManeuver(man)
+                                if (pref != null && pref in availableDirs) pref else null
+                            }
+                        }
+                        assertEquals(
+                            "组合 angs=$angs st=$st hi=$hi man=$man 输出 id=$id 的高亮方向必须符合预期",
+                            expectedBright,
+                            brightDirOfId[id],
+                        )
                     }
                 }
             }
@@ -886,6 +934,12 @@ class CarPlayNavigationHudTest {
             CarPlayRouteGuidanceUpdate(currentManeuverIndices = listOf(2)),
         )
         assertNotNull(maneuverSwitchOnly)
+        // P1-04 关键断言：动作刚切到右转但旧车道尚未续订/清除时，禁止用新右转动作把旧直+右车道重算成亮右 (33)，必须维持原直行绑定 (32)
+        assertEquals(
+            "切换新动作的过渡帧不得拿新动作重算旧车道高亮方向",
+            listOf(11, 15, 15, 32),
+            maneuverSwitchOnly!!.laneArrows,
+        )
         val passedJunction = assembler.onRouteGuidanceUpdate(
             CarPlayRouteGuidanceUpdate(
                 distanceToNextManeuverMeters = 900,
@@ -910,6 +964,340 @@ class CarPlayNavigationHudTest {
             ),
         )
         assertTrue("laneGuidanceTotalCount=0 必须清空旧车道", clearedByZeroTotal!!.laneArrows.isEmpty())
+    }
+
+    @Test
+    fun compositeLaneWithoutHighlightFallsBackToDimWhenManeuverMismatchesOrUnknown() {
+        // P2-01：多方向复合车道缺省 highlightAngle 且与动作不匹配/未知时，必须回落全暗图标，绝不盲猜亮错方向
+        assertEquals(6, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(-90, 90)), maneuverType = 3))  // 左+右 + 直行 -> 全暗左+右 (6)
+        assertEquals(50, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(90, 180)), maneuverType = 1)) // 右+掉头 + 左转 -> 全暗右+掉头 (50)
+        assertEquals(4, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(0, 90)), maneuverType = -1))   // 右+直 + 未知 -> 全暗右+直 (4)
+        assertEquals(6, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 1, listOf(-90, 90)), maneuverType = -1)) // 左+右 Good + 未知 -> 全暗左+右 (6)
+        // 单方向推荐车道无 highlightAngle 且动作未知时，无歧义直接点亮唯一方向
+        assertEquals(15, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(0)), maneuverType = -1))
+        assertEquals(16, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(-90)), maneuverType = -1))
+        assertEquals(18, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(90)), maneuverType = -1))
+        assertEquals(20, CarPlayTbtMapper.mapLaneIconId(CarPlayLaneInfo(0, 2, listOf(180)), maneuverType = -1))
+    }
+
+    @Test
+    fun assemblerClearsStaleLanesAcrossIntermediateJunctionsWithinSameManeuver() {
+        // P1-02 恢复父提交长直路经过多个中间红绿灯路口的回归用例
+        val assembler = CarPlayNavigationStateAssembler(nowMillisProvider = { 1_700_000_000_000L })
+        assembler.onManeuverUpdate(
+            CarPlayManeuverUpdate(index = 0, maneuverType = 3, afterManeuverRoadName = "进入 疏港公路"),
+        )
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(
+                index = 0,
+                lanes = listOf(
+                    CarPlayLaneInfo(0, 0, listOf(-90, 180)),
+                    CarPlayLaneInfo(1, 2, listOf(0), 0),
+                    CarPlayLaneInfo(2, 2, listOf(0), 0),
+                    CarPlayLaneInfo(3, 0, listOf(0, 90)),
+                ),
+            ),
+        )
+        val junction1 = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                guidanceState = CarPlayRouteGuidanceState.ROUTE_SET,
+                distanceToNextManeuverMeters = 4_900,
+                currentManeuverIndices = listOf(0),
+                currentLaneGuidanceIndex = 0,
+                laneGuidanceTotalCount = 1,
+                laneGuidanceShownInApp = true,
+                sourceName = "高德地图",
+            ),
+        )
+        assertEquals(listOf(11, 15, 15, 4), junction1!!.laneArrows)
+
+        val midDelta = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                distanceToNextManeuverMeters = 4_600,
+                currentRoadName = "疏港公路",
+                currentManeuverIndices = listOf(0),
+                sourceName = "高德地图",
+            ),
+        )
+        assertEquals(listOf(11, 15, 15, 4), midDelta!!.laneArrows)
+
+        // 前进 500m 离开中间路口，收到携带 totalCount=1 却省略 laneIdx/shownInApp 的帧 -> 立刻清空旧车道
+        val junction2NoLane = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                distanceToNextManeuverMeters = 4_400,
+                laneGuidanceTotalCount = 1,
+            ),
+        )
+        assertTrue("同 maneuver 经过中间路口后必须清除旧车道", junction2NoLane!!.laneArrows.isEmpty())
+    }
+
+    @Test
+    fun assemblerClearsLanesWhenDistanceJumpsBeforeManeuverSwitchAndOnShortConsecutiveJunctions() {
+        val assembler = CarPlayNavigationStateAssembler(nowMillisProvider = { 1_700_000_000_000L })
+        assembler.onManeuverUpdate(CarPlayManeuverUpdate(index = 1, maneuverType = 3, afterManeuverRoadName = "中山路"))
+        assembler.onManeuverUpdate(CarPlayManeuverUpdate(index = 2, maneuverType = 2, afterManeuverRoadName = "文一路"))
+        assembler.onManeuverUpdate(CarPlayManeuverUpdate(index = 3, maneuverType = 1, afterManeuverRoadName = "学院路"))
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 0, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(0), 0))),
+        )
+        val init = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                guidanceState = CarPlayRouteGuidanceState.ROUTE_SET,
+                distanceToNextManeuverMeters = 30,
+                currentManeuverIndices = listOf(1),
+                currentLaneGuidanceIndex = 0,
+                laneGuidanceShownInApp = true,
+            ),
+        )
+        assertEquals(listOf(15), init!!.laneArrows)
+
+        // P1-01：先距离跳变 30m -> 900m，下一帧才切动作 #1 -> #2，再递减 880m -> 必须在切动作时清除旧车道
+        assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(distanceToNextManeuverMeters = 900))
+        val afterManSwitch = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(currentManeuverIndices = listOf(2)))
+        assertTrue("距离先跳变、动作后切换也必须清除旧车道", afterManSwitch!!.laneArrows.isEmpty())
+        val afterDecay = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(distanceToNextManeuverMeters = 880))
+        assertTrue(afterDecay!!.laneArrows.isEmpty())
+
+        // P1-03：短距离连续路口（10m -> 先切动作 #3 -> 收到微抖 15m -> 收到 120m，跃升仅 110m < 150m）仍必须清除旧车道
+        assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                distanceToNextManeuverMeters = 10,
+                currentLaneGuidanceIndex = 0,
+                laneGuidanceShownInApp = true,
+            ),
+        )
+        assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(currentManeuverIndices = listOf(3)))
+        val jitter = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(distanceToNextManeuverMeters = 15))
+        assertEquals("微抖阶段保留旧车道并维持 pending", listOf(15), jitter!!.laneArrows)
+        val shortNextJunction = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(distanceToNextManeuverMeters = 120))
+        assertTrue("短距离连续路口（10m -> 120m）过路口后必须清除旧车道", shortNextJunction!!.laneArrows.isEmpty())
+    }
+
+    @Test
+    fun assemblerProtectsCurrentManeuverOnPrefetchZeroAndRevokesLanesWhileWaitingNewManeuver() {
+        val assembler = CarPlayNavigationStateAssembler(nowMillisProvider = { 1_700_000_000_000L })
+
+        // P1-05：当前动作 #5 右转 + 无 highlightAngle 复合车道 [0,90] -> 映射为 33（亮右）
+        assembler.onManeuverUpdate(CarPlayManeuverUpdate(index = 5, maneuverType = 2, afterManeuverRoadName = "天目山路"))
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 1, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(0, 90)))),
+        )
+        val active = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                guidanceState = CarPlayRouteGuidanceState.ROUTE_SET,
+                distanceToNextManeuverMeters = 200,
+                currentManeuverIndices = listOf(5),
+                currentLaneGuidanceIndex = 1,
+                laneGuidanceShownInApp = true,
+            ),
+        )
+        assertEquals(103, active!!.tbtArrowId)
+        assertEquals(listOf(33), active.laneArrows)
+
+        // 预推下一段 0x5202(index=0) 后再收到距离增量 -> 当前动作 #5 的类型、路名与右转高亮车道不得退化
+        assembler.onManeuverUpdate(CarPlayManeuverUpdate(index = 0, maneuverType = 3, afterManeuverRoadName = "新路段"))
+        val afterPrefetchZero = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(distanceToNextManeuverMeters = 180),
+        )
+        assertNotNull(afterPrefetchZero)
+        assertEquals(103, afterPrefetchZero!!.tbtArrowId)
+        assertEquals(2, afterPrefetchZero.appleManeuverType)
+        assertEquals("天目山路", afterPrefetchZero.nextRoadName)
+        assertEquals("预推 0x5202(index=0) 绝不能破坏当前动作导致车道退化", listOf(33), afterPrefetchZero.laneArrows)
+
+        // P1-06：切入尚未收到 0x5202 的新动作 #6，但同帧明确 laneGuidanceTotalCount=0 撤车道 -> 必须立即返回清空车道的快照
+        val revokedWhileWaiting = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                currentManeuverIndices = listOf(6),
+                laneGuidanceTotalCount = 0,
+            ),
+        )
+        assertNotNull("等待新 0x5202 时明确撤销车道必须立即下发空车道快照", revokedWhileWaiting)
+        assertTrue("主导航卡片保持活跃不闪退", revokedWhileWaiting!!.active)
+        assertEquals(103, revokedWhileWaiting.tbtArrowId)
+        assertTrue("必须立即清空旧车道", revokedWhileWaiting.laneArrows.isEmpty())
+    }
+
+    @Test
+    fun assemblerIsolatesReroutingLoadingCacheAndHandlesShownInheritanceTotalShrinkAndPrefetchBatches() {
+        val assembler = CarPlayNavigationStateAssembler(nowMillisProvider = { 1_700_000_000_000L })
+        assembler.onManeuverUpdate(CarPlayManeuverUpdate(index = 0, maneuverType = 1, afterManeuverRoadName = "环城北路"))
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 1, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(-90), -90))),
+        )
+        val initial = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                guidanceState = CarPlayRouteGuidanceState.ROUTE_SET,
+                distanceToNextManeuverMeters = 300,
+                currentManeuverIndices = listOf(0),
+                currentLaneGuidanceIndex = 1,
+                laneGuidanceTotalCount = 2,
+                laneGuidanceShownInApp = true,
+            ),
+        )
+        assertEquals(listOf(16), initial!!.laneArrows)
+
+        // P2-02：隐藏后重复收到相同索引（省略 shownInApp）不得误重显；切到新索引才自动恢复
+        val hidden = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(laneGuidanceShownInApp = false))
+        assertTrue(hidden!!.laneArrows.isEmpty())
+        val sameIdxRepeat = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(currentLaneGuidanceIndex = 1))
+        assertTrue("同索引省略 shownInApp 必须保持隐藏状态", sameIdxRepeat!!.laneArrows.isEmpty())
+
+        // P2-04：预推 #2 -> 再收 #0 -> 激活 #2（#2 不被 #0 清空）
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 2, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(90), 90))),
+        )
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 0, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(0), 0))),
+        )
+        val activatedIdx2 = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(currentLaneGuidanceIndex = 2, laneGuidanceTotalCount = 3),
+        )
+        assertEquals("预推 #0 不得删掉刚预推的 #2，切新索引自动恢复可见", listOf(18), activatedIdx2!!.laneArrows)
+
+        // P2-03：车道总数缩减为 1，旧索引 2 越界 -> 立即清空
+        val shrunk = assembler.onRouteGuidanceUpdate(CarPlayRouteGuidanceUpdate(laneGuidanceTotalCount = 1))
+        assertTrue("laneGuidanceTotalCount 缩减导致当前索引越界时必须清空", shrunk!!.laneArrows.isEmpty())
+
+        // P2-04：正在展示 #0 时收到预推新 #0，不得提前覆盖正在展示的旧 #0，待 0x5201 确认后切换
+        val showZero = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(currentLaneGuidanceIndex = 0, laneGuidanceTotalCount = 1, laneGuidanceShownInApp = true),
+        )
+        assertEquals(listOf(15), showZero!!.laneArrows)
+        val prefetchNewZero = assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 0, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(180), 180))),
+        )
+        assertNull("当前展示 #0 时预推新 #0 不得直接覆盖当前画面", prefetchNewZero)
+        assertEquals(listOf(15), assembler.currentSnapshot().laneArrows)
+        val confirmNewZero = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(currentLaneGuidanceIndex = 0, laneGuidanceShownInApp = true),
+        )
+        assertEquals("0x5201 确认后立即切换为新批次 #0", listOf(20), confirmNewZero!!.laneArrows)
+
+        // P1-07：进入 REROUTING 隔离旧路线缓存，后续省略 guidanceState 再传旧索引 0 不得复活旧车道
+        val rerouting = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(guidanceState = CarPlayRouteGuidanceState.REROUTING),
+        )
+        assertTrue(rerouting!!.laneArrows.isEmpty())
+        val duringReroutingOldIdx = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(currentLaneGuidanceIndex = 0),
+        )
+        assertTrue("偏航重算期间禁止重新显示旧路线车道", duringReroutingOldIdx!!.laneArrows.isEmpty())
+
+        // P1-07 下半段：LOADING 同帧带新索引 0 + 预加载新 0x5204(0)，LOADING 期间不显示，恢复 ROUTE_SET 自动展现
+        val loadingWithNewIdx = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(
+                guidanceState = CarPlayRouteGuidanceState.LOADING,
+                currentLaneGuidanceIndex = 0,
+                laneGuidanceTotalCount = 1,
+            ),
+        )
+        assertTrue(loadingWithNewIdx!!.laneArrows.isEmpty())
+        assembler.onLaneGuidanceUpdate(
+            CarPlayLaneGuidanceUpdate(index = 0, lanes = listOf(CarPlayLaneInfo(0, 2, listOf(-90), -90))),
+        )
+        assertTrue("LOADING 期间预加载的车道暂不显示", assembler.currentSnapshot().laneArrows.isEmpty())
+        val backToRouteSet = assembler.onRouteGuidanceUpdate(
+            CarPlayRouteGuidanceUpdate(guidanceState = CarPlayRouteGuidanceState.ROUTE_SET),
+        )
+        assertEquals("恢复 ROUTE_SET 后自动呈现 LOADING 期间预加载的新路线车道", listOf(16), backToRouteSet!!.laneArrows)
+    }
+
+    @Test
+    fun hudVhalPlannerRefreshesLaneIndependentlyOfFrequentTbtUpdatesAndRespectsPropMask() {
+        // P1-08 & P2-05
+        val planner = HudVhalPushPlanner(heartbeatIntervalMs = 4_000L)
+        val fullMask = LynkHudBridgeContract.MASK_TBT or LynkHudBridgeContract.MASK_ETA or LynkHudBridgeContract.MASK_LANE
+        val laneBytes = LynkIpcpNaviProto.encodeNaviLaneInfo(listOf(1, 15, 18))
+        val etaBytes = LynkIpcpNaviProto.encodeNaviEtaInfo(50, 1, 10, "14:35 到达")
+
+        // t=0s：首次写入 TBT + ETA + Lane
+        val tbt0 = LynkIpcpNaviProto.encodeNaviTbtInfo(1, 102, 350, 0, "西湖大道")
+        val p0 = planner.plan(tbt0, etaBytes, laneBytes, fullMask, hasPushedActive = false, nowElapsedMs = 1_000L, snapshotHasLanes = true)
+        assertNotNull(p0.sendTbt)
+        assertNotNull(p0.sendLane)
+        planner.recordSuccess(p0, 1_000L)
+
+        // t=1s..3s：每秒距离变化导致 TBT 持续写入、Lane 字节未变
+        for (sec in 1..3) {
+            val tbtN = LynkIpcpNaviProto.encodeNaviTbtInfo(1, 102, 350 - sec * 10, 0, "西湖大道")
+            val nowMs = 1_000L + sec * 1_000L
+            val pN = planner.plan(tbtN, etaBytes, laneBytes, fullMask, hasPushedActive = true, nowElapsedMs = nowMs, snapshotHasLanes = true)
+            assertNotNull(pN.sendTbt)
+            assertNull("未满 4s 且车道未变不重复写 Lane", pN.sendLane)
+            planner.recordSuccess(pN, nowMs)
+        }
+
+        // t=4s：虽然 TBT 刚刚在 3s 写过，但 Lane 距上次成功写入已满 4s -> 必须独立触发 Lane 补发！
+        val tbt4 = LynkIpcpNaviProto.encodeNaviTbtInfo(1, 102, 310, 0, "西湖大道")
+        val p4 = planner.plan(tbt4, etaBytes, laneBytes, fullMask, hasPushedActive = true, nowElapsedMs = 5_000L, snapshotHasLanes = true)
+        assertTrue("持续更新 TBT 时仍必须在 4s 独立触发 Lane 心跳", p4.needLaneRefresh)
+        assertNotNull("4s 必须补发 sendLane 以从原车高德覆写中恢复", p4.sendLane)
+        planner.recordSuccess(p4, 5_000L)
+
+        // P2-05：缺少 MASK_LANE 权限时，不得假写 Lane 也不得缓存假成功的 lastLaneBytes
+        planner.reset()
+        val noLaneMask = LynkHudBridgeContract.MASK_TBT or LynkHudBridgeContract.MASK_ETA
+        val pNoLane = planner.plan(tbt0, etaBytes, laneBytes, noLaneMask, hasPushedActive = false, nowElapsedMs = 10_000L, snapshotHasLanes = true)
+        assertNotNull(pNoLane.sendTbt)
+        assertNull(pNoLane.sendLane)
+        assertTrue("缺少车道写权限时必须上报 laneUnsupported", pNoLane.laneUnsupported)
+        planner.recordSuccess(pNoLane, 10_000L)
+        assertNull("未写入的车道不得缓存假字节", planner.lastLaneBytes)
+    }
+
+    @Test
+    fun serialConflatedHudWorkerNeverCancelsInFlightHandshakeAndDeliversLatestSnapshot() = runBlocking {
+        // P1-09：模拟耗时握手期间高频到达 5 帧快照，验证在途握手 0 取消且最终最新帧必达
+        val processed = CopyOnWriteArrayList<Int>()
+        val cancelledCount = AtomicInteger(0)
+        val firstInFlight = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val allowFinishFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val finishedLatest = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val worker = SerialConflatedWorker<Int>(this) { value ->
+            try {
+                if (value == 1) {
+                    firstInFlight.complete(Unit)
+                    allowFinishFirst.await()
+                }
+                processed.add(value)
+                if (value == 5) finishedLatest.complete(Unit)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                cancelledCount.incrementAndGet()
+                throw ce
+            }
+        }
+
+        worker.submit(1)
+        kotlinx.coroutines.withTimeout(2_000L) { firstInFlight.await() }
+        // 在 1 正在握手期间高频连续提交 2, 3, 4, 5
+        worker.submit(2)
+        worker.submit(3)
+        worker.submit(4)
+        worker.submit(5)
+        // 放行 1 完成握手，串行消费者应合并 2/3/4 并紧接着交付最新帧 5
+        allowFinishFirst.complete(Unit)
+
+        kotlinx.coroutines.withTimeout(2_000L) { finishedLatest.await() }
+        worker.stop()
+        assertEquals("在途握手/写入绝不能被高频新帧取消", 0, cancelledCount.get())
+        assertEquals("首帧完整执行，中间过期帧合并，最终必达最新帧 5", listOf(1, 5), processed)
+    }
+
+    @Test
+    fun iap2ForceRestartResetsRouteGuidanceSession() {
+        // P1-10：重叠重连强制重启 iAP2 时必须同步重置导航汇聚器
+        val resetReasons = ArrayList<String>()
+        val session = CarPlayIap2OverWifiSession(
+            accessoryNameProvider = { "领克 08" },
+            btMacProvider = { "AA:BB:CC:DD:EE:FF" },
+            sendRaw = { _, _, _ -> },
+            onNowPlayingDelta = {},
+            onArtworkReceived = { _, _ -> },
+            onRouteGuidanceSessionReset = { reason -> resetReasons.add(reason) },
+        )
+        session.start(forceRestart = true)
+        assertTrue(resetReasons.contains("iap2_force_restart"))
     }
 
     /** 独立微型 Protobuf wire 解码器，用于校验 Nano Protobuf 编码输出字节与字段号 100% 匹配。 */

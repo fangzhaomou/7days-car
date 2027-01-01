@@ -1,6 +1,11 @@
 package com.qqmusic.car.launcher
 
+import com.qqmusic.car.carplay.ui.CarPlayVideoViewportMath
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LauncherSplitLayoutTest {
@@ -78,5 +83,58 @@ class LauncherSplitLayoutTest {
         assertEquals(railW, swapped.mapStartPx)
         assertEquals(railW + swapped.mapWidthPx, swapped.musicStartPx)
         assertEquals(totalW, swapped.musicStartPx + swapped.musicWidthPx)
+    }
+
+    @Test
+    fun narrowWindowWithSub320MapSlotFallsBackToCompactOverlayInsteadOfStallingMap() {
+        // P2-13：520×520 @ 160dpi 窗口若进入三栏，地图宽度仅 ~272px < 320px 会导致 TaskOrganizer 永远不启动
+        val narrow = resolveLauncherWindowGeometry(widthPx = 520, heightPx = 520, nativeDensity = 1.0f)
+        assertTrue("地图槽位不足 320px 的窄窗必须自动回落紧凑全屏地图布局", narrow.useCompactTopNavAndCard)
+
+        // 领克 08 2560×1600 与 2/3 横中屏 1700×1600 正常进入三栏
+        val large = resolveLauncherWindowGeometry(widthPx = 2560, heightPx = 1600, nativeDensity = 1.0f)
+        assertEquals(LauncherWindowTier.LARGE_WIDE, large.tier)
+        assertFalse(large.useCompactTopNavAndCard)
+
+        val medium = resolveLauncherWindowGeometry(widthPx = 1700, heightPx = 1600, nativeDensity = 1.0f)
+        assertEquals(LauncherWindowTier.MEDIUM_HORIZONTAL, medium.tier)
+        assertFalse(medium.useCompactTopNavAndCard)
+    }
+
+    @Test
+    fun carPlayViewportMathPreservesFullScreenOnWideAndLetterboxesWithTouchGuardOnMedium() {
+        // P2-06：2560×1600 主屏（1602×1330 vs 1632×1344，偏差 0.8% <= 5%）-> 保持全铺满零黑边
+        val wideLayout = CarPlayVideoViewportMath.computeLayout(
+            viewWidth = 1602,
+            viewHeight = 1330,
+            sourceWidth = 1632,
+            sourceHeight = 1344,
+        )
+        assertFalse(wideLayout.letterboxed)
+        assertEquals(1f, wideLayout.scaleX, 0.001f)
+        assertEquals(1f, wideLayout.scaleY, 0.001f)
+
+        // 1700×1600 横中屏（989×1331 vs 1632×1344，偏差 38.8% > 5%）-> Fit-Center 等比居中
+        val mediumLayout = CarPlayVideoViewportMath.computeLayout(
+            viewWidth = 989,
+            viewHeight = 1331,
+            sourceWidth = 1632,
+            sourceHeight = 1344,
+        )
+        assertTrue(mediumLayout.letterboxed)
+        assertEquals(989f, mediumLayout.contentWidth, 0.5f)
+        val expectedContentH = 989f / (1632f / 1344f)
+        assertEquals(expectedContentH, mediumLayout.contentHeight, 0.5f)
+        assertEquals((1331f - expectedContentH) * 0.5f, mediumLayout.offsetY, 0.5f)
+
+        // 点击上下留白黑边必须返回 null 拦截误触
+        assertNull(CarPlayVideoViewportMath.mapTouchToContent(500f, 30f, mediumLayout, isDown = true))
+        assertNull(CarPlayVideoViewportMath.mapTouchToContent(500f, 1300f, mediumLayout, isDown = true))
+
+        // 点击视频有效中心应 1:1 映射到有效内容区正中
+        val center = CarPlayVideoViewportMath.mapTouchToContent(989f * 0.5f, 1331f * 0.5f, mediumLayout, isDown = true)
+        assertNotNull(center)
+        assertEquals(mediumLayout.contentWidth * 0.5f, center!!.first, 0.5f)
+        assertEquals(mediumLayout.contentHeight * 0.5f, center.second, 0.5f)
     }
 }

@@ -82,11 +82,19 @@ class CarPlayIap2OverWifiSession(
      */
     fun start(forceRestart: Boolean = false) {
         val magicToSend: ByteArray
+        val notifyReadyLost: Boolean
         synchronized(lock) {
             if (!forceRestart && active && (detectDone || identified)) return
-            resetLocked(notifyLost = true)
+            notifyReadyLost = identified || authenticated || nowPlayingSubscribed
+            resetLocked(notifyLost = false)
             active = true
             magicToSend = Iap2Codec.DETECT_MAGIC
+        }
+        if (forceRestart) {
+            onRouteGuidanceSessionReset("iap2_force_restart")
+        }
+        if (notifyReadyLost) {
+            onSessionReadyChanged(false)
         }
         log("[iAP2-WiFi] 启动 CarPlay NowPlaying 隧道 (forceRestart=$forceRestart)，TX Detect Magic (${magicToSend.size}B)")
         sendRaw(magicToSend, "iAP2(DetectMagic)", false)

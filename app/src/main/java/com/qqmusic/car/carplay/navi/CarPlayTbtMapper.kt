@@ -13,7 +13,7 @@ import kotlin.math.roundToInt
  * 领克 08 AR-HUD 与液晶仪表 TBT 转向图标、距离、ETA 与车道线精确映射器：
  * - 54 项 Apple ManeuverType (0..53) 映射 1:1 对齐领克原厂 `assets/tbt.cfg` 与 `TBTIconIdMapper`；
  * - 距离与 ETA 格式化 1:1 对齐 `ECarXClusterService` `IPCPFormat`；
- * - 57 项车道线组合图标 1:1 对齐 `XSFNaviService` 标准车道编码表。
+ * - 42 项原厂单向高亮方向组合图标 + 2 项可变车道图标（暗 `55` / 亮 `62`）1:1 对齐领克 08 原厂高德 `LaneInfoResUtil`。
  */
 object CarPlayTbtMapper {
     private const val DISTANCE_1KM = 1_000
@@ -193,6 +193,10 @@ object CarPlayTbtMapper {
         }
 
         // 决定唯一高亮方向（领克 08 原厂高德表全部为单向高亮，绝不输出多向同时高亮的百度扩展 ID）
+        val directionCount = (if (hasLeft) 1 else 0) +
+            (if (hasRight) 1 else 0) +
+            (if (hasFront) 1 else 0) +
+            (if (hasUturn) 1 else 0)
         val highlightDir: Char? = if (isRecommended) {
             if (validHighlight != null) {
                 val dir = classifyAngle(validHighlight)
@@ -203,7 +207,18 @@ object CarPlayTbtMapper {
                     'U' -> hasUturn = true
                 }
                 dir
+            } else if (directionCount == 1) {
+                // 单方向车道无歧义，直接点亮唯一方向
+                when {
+                    hasFront -> 'F'
+                    hasLeft -> 'L'
+                    hasRight -> 'R'
+                    hasUturn -> 'U'
+                    else -> null
+                }
             } else {
+                // 复合车道未给显式 highlightAngle 时，仅当当前转向动作方向确属该车道可选方向才高亮；
+                // 无法匹配动作或动作未知时回落全暗图标，绝不按固定优先级盲猜相反方向误导驾驶。
                 val preferred = preferredDirectionForManeuver(maneuverType)
                 val matchesPreferred = when (preferred) {
                     'L' -> hasLeft
@@ -212,14 +227,7 @@ object CarPlayTbtMapper {
                     'U' -> hasUturn
                     else -> false
                 }
-                when {
-                    matchesPreferred -> preferred
-                    hasFront -> 'F'
-                    hasLeft -> 'L'
-                    hasRight -> 'R'
-                    hasUturn -> 'U'
-                    else -> null
-                }
+                if (matchesPreferred) preferred else null
             }
         } else {
             null

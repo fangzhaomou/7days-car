@@ -17,7 +17,7 @@
   </a>
   <img src="https://img.shields.io/badge/Android-10%2B%20(arm64--v8a)-10B981?style=flat-square&logo=android&logoColor=white" alt="Android 10+" />
   <img src="https://img.shields.io/badge/Stack-Kotlin%20%7C%20Compose%20%7C%20C11%20NDK-334155?style=flat-square" alt="Tech Stack" />
-  <img src="https://img.shields.io/badge/Version-v2.3.7-1E293B?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v2.3.8-1E293B?style=flat-square" alt="Version" />
 </p>
 
 <p>
@@ -48,7 +48,7 @@
 
 | 模块 | 技术实现 | 核心能力 |
 | :--- | :--- | :--- |
-| **融合车机桌面** | `ActivityView` + Jetpack Compose | 方案 B1 三栏布局：左侧 1/3 羽化融合音乐舞台 + 右侧 2/3 原车真地图 / 无线 CarPlay 一键切换，完整保留原厂仪表、AR-HUD、车规惯导与 NOA |
+| **融合车机桌面** | `TaskOrganizer` / `ActivityView` + Jetpack Compose | 方案 B1 三栏布局：最左侧 56dp（横中屏 52dp）固定应用切换栏 + 可左右一键互换的音乐舞台与原车真地图 / 无线 CarPlay 视窗，完整保留原厂仪表、AR-HUD、车规惯导与 NOA |
 | **无线 CarPlay** | 原车 MFi 3.0 硬件认证 + HAP / SRTP + iAP2 | 支持 60fps 硬件连续曲率圆角投屏、主驾头枕导航独立播报（`bus1`）、CarPlay 音乐经 EQ 与 7.1.2 全景声增强（`bus3`）、曲目/封面同步与 AR-HUD 桥接 |
 | **座舱全景声** | 开源 SAF NDK + 纯 Kotlin STFT | 48/96/192 kHz 自适应 `afSTFT`、`2.0 ~ 7.1.2` 声道布局、延时对齐 95Hz LFE、内置 21 款车型参考档案及俯视逐声道点测图 |
 | **原生 64-bit EQ** | C11 双精度双二阶滤波引擎 | 最高 16 段 PEQ / 10 段 GEQ、20ms 无爆音交叉淡化、ISO 226 等响度、30 套预设、29 种曲风 Auto-EQ 与 REW / AutoEQ 导入导出 |
@@ -60,7 +60,7 @@
 ## 核心功能
 
 ### 1. 方案 B1 三栏融合桌面 & 8 套播放页皮肤
-- **三栏分屏零遮挡**：最左侧常驻 68dp 导航栏直接集成「原车地图 / 无线 CarPlay」一键切换与设备管理入口；中间 1/3 为羽化融雾音乐舞台；右侧 2/3 承载原车真地图或无线 CarPlay 画面。
+- **三栏分屏与左右可换位**：最左侧常驻 56dp（2/3 横中屏 52dp）固定应用切换栏，集成「无线 CarPlay / 原车高德地图 / 七天音乐 / 原车桌面」应用图标、一键左右换位（`⇄`）与底部设置/账号入口；音乐舞台与地图/CarPlay 视窗支持左音乐右地图或左地图右音乐无级切换，音乐区左上角收拢为精简「≡ 菜单」胶囊。
 - **8 套播放页皮肤**：内置 **4 套沉浸歌词皮肤 + 4 套横屏无歌词纯享皮肤**（暗黑黑胶、苹果磨砂、经典倾斜、CoverFlow 等）与纯色实底压屏弹窗，自动适配超宽横屏、多比例分屏与竖屏。
 
 ### 2. 无线 CarPlay 全栈接收端（基于原车苹果硬件授权）

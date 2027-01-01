@@ -164,7 +164,18 @@ data class CarPlayHudSnapshot(
     val appleManeuverType: Int = -1,
     /** 是否属于左行区域（英国/日本等，中国大陆为 false） */
     val leftHandTraffic: Boolean = false,
+    /** 当前激活的转向动作索引（诊断日志用） */
+    val activeManeuverIndex: Int = -1,
+    /** 当前激活的车道组索引（诊断日志用） */
+    val activeLaneGuidanceIndex: Int = -1,
+    /** 最近一次车道被清空的原因标签（诊断日志用） */
+    val laneClearReason: String = "",
 ) {
+    /** 供日志去重使用的精确诊断键（包含实际车道 ID 列表、动作/车道索引与清理原因）。 */
+    fun toDiagnosticLogKey(): String =
+        "$active|$naviStatus|$tbtArrowId|$nextTurnDistValue/$nextTurnDistUnit|$nextRoadName|" +
+            "manIdx=$activeManeuverIndex|laneIdx=$activeLaneGuidanceIndex|lanes=$laneArrows|clear=$laneClearReason"
+
     /** 便于设置页与日志展示的简短导航摘要。 */
     fun toBriefSummary(): String {
         if (!active) return "待命中（CarPlay 未在导航）"

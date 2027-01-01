@@ -1,11 +1,15 @@
 package com.qqmusic.car.carplay.navi
 
 import java.util.LinkedHashMap
+import kotlin.math.abs
 
 /**
  * CarPlay iAP2 导航三路增量消息 (`0x5201` 路由指引 + `0x5202` 转向动作 + `0x5204` 车道指引) 状态汇聚器：
  * - 正确处理 iOS 增量更新（单帧只更新距离时保留当前路名、转向索引、来源地图名）；
  * - 兼容 `0x5202` / `0x5204` 晚于 `0x5201` 到达的乱序场景：新动作或新车道命中当前索引时立即重算并输出新快照；
+ * - 严格分离“当前正在展示的车道组”与“待激活批次缓存”，绑定车道归属动作，避免动作刚切换就拿新动作误重算旧车道；
+ * - 同时支持“先切动作后报距离”和“先距离跃升后切动作”两种过路口帧序及短距连续路口清理；
+ * - 偏航重算/加载期间隔离旧路线缓存并阻止展示旧车道，允许预加载新路线车道并在恢复 `ROUTE_SET` 后展示；
  * - 导航结束（`NO_ROUTE` / `ARRIVED`）或断连时自动重置内部缓存并输出清空快照。
  */
 class CarPlayNavigationStateAssembler(
@@ -25,9 +29,23 @@ class CarPlayNavigationStateAssembler(
     private var distanceToNextManeuverDisplayUnit: CarPlayDistanceUnit? = null
     private var currentManeuverIndex: Int = -1
     private var lastResolvedManeuverIndex: Int = -1
+    private var lastResolvedManeuver: CarPlayManeuverUpdate? = null
+
     private var currentLaneGuidanceIndex: Int = -1
+    private var laneGuidanceTotalCount: Int = -1
     private var laneGuidanceShownInApp: Boolean? = null
+    private var activeLaneGuidance: CarPlayLaneGuidanceUpdate? = null
+    private var laneBoundManeuverIndex: Int = -1
+    private var laneBoundManeuverType: Int = -1
+    private var laneConfirmedAtDistanceMeters: Long = -1L
+    private var lastLaneClearReason: String = ""
+
+    private var routeGuidanceFrameSeq: Long = 0L
     private var pendingManeuverJumpClear: Boolean = false
+    private var pendingManeuverJumpBaseMeters: Long = -1L
+    private var pendingManeuverJumpDeadlineSeq: Long = 0L
+    private var recentDistanceJumpSeq: Long = 0L
+
     private var sourceName: String = ""
 
     private val maneuvers = LinkedHashMap<Int, CarPlayManeuverUpdate>()
@@ -65,8 +83,12 @@ class CarPlayNavigationStateAssembler(
             return if (wasActive) latestSnapshot else null
         }
 
+        routeGuidanceFrameSeq += 1L
         val nowMs = nowMillisProvider()
+        val wasTransientState = isTransientGuidanceState(guidanceState)
         update.guidanceState?.let { guidanceState = it }
+        val isTransientState = isTransientGuidanceState(guidanceState)
+
         update.currentRoadName?.let { currentRoadName = it }
         update.destinationName?.let { destinationName = it }
         update.estimatedTimeOfArrivalSec?.let { estimatedTimeOfArrivalSec = it }
@@ -98,60 +120,155 @@ class CarPlayNavigationStateAssembler(
         }
         val maneuverChanged = prevManeuverIndex >= 0 && currentManeuverIndex != prevManeuverIndex
 
-        // 精准处理车道生命周期，防止“刚出现就秒消失”与“过完大路口长期粘连”两个极端：
-        // 1) laneGuidanceTotalCount == 0 或偏航/加载重算：明确清空车道与索引；
-        // 2) 收到显式 currentLaneGuidanceIndex：更新索引（遵循同帧 shownInApp，未带则自动恢复显示）；
-        // 3) laneGuidanceTotalCount > 0 但省略 currentLaneGuidanceIndex 属于 iAP2 常规增量帧，绝不误清正在显示的车道！
-        // 4) 驶过旧路口判定：仅当确实切换转向动作（含先切动作、后报距离的两帧拆分）且距离跃升 >150m 且未续订车道时，
-        //    立刻撤下上一路口的旧车道（优先级高于沿用的 shownInApp=true）；同动作内的普通增量/定位纠偏绝不误清；
-        // 5) 其余情况收到 laneGuidanceShownInApp == false 时隐藏展示但保留索引，切回 true 时秒恢复。
-        val isReroutingOrLoading = update.guidanceState == CarPlayRouteGuidanceState.REROUTING ||
-            update.guidanceState == CarPlayRouteGuidanceState.LOADING ||
-            update.guidanceState == CarPlayRouteGuidanceState.LOCATING
-        val distDeltaMeters = if (prevDistanceToNextMeters >= 0L && update.distanceToNextManeuverMeters != null) {
-            update.distanceToNextManeuverMeters - prevDistanceToNextMeters
-        } else {
-            null
+        // 进入偏航重算/加载/定位暂态时，彻底隔离并清空旧路线车道缓存；
+        // 但同帧或暂态期间收到的新路线预加载车道索引允许暂存，待恢复 ROUTE_SET 时直接呈现。
+        if (!wasTransientState && isTransientState) {
+            clearLaneStateLocked(clearCache = true, reason = "transient_${guidanceState.name.lowercase()}")
+            clearJumpTrackersLocked()
         }
-        val passedJunctionOnManeuverChange = (maneuverChanged || pendingManeuverJumpClear) &&
-            distDeltaMeters != null &&
-            distDeltaMeters > MANEUVER_JUMP_CLEAR_THRESHOLD_METERS
 
-        if (update.currentLaneGuidanceIndex != null || update.laneGuidanceTotalCount == 0 || isReroutingOrLoading) {
-            pendingManeuverJumpClear = false
-        } else if (maneuverChanged && update.distanceToNextManeuverMeters == null) {
-            pendingManeuverJumpClear = true
-        } else if (update.distanceToNextManeuverMeters != null) {
-            pendingManeuverJumpClear = false
+        // 记录“距离先跃升、动作后切换”的短窗观测：同帧未切动作且未显式续订车道时，若出现过路口特征距离跃升，记下帧号
+        val sameFrameDistanceJump = update.distanceToNextManeuverMeters != null &&
+            isJunctionDistanceJump(prevDistanceToNextMeters, update.distanceToNextManeuverMeters)
+        if (!maneuverChanged &&
+            !pendingManeuverJumpClear &&
+            update.currentLaneGuidanceIndex == null &&
+            sameFrameDistanceJump
+        ) {
+            recentDistanceJumpSeq = routeGuidanceFrameSeq
         }
+
+        val hasUnconsumedRecentJump = recentDistanceJumpSeq > 0L &&
+            (routeGuidanceFrameSeq - recentDistanceJumpSeq) <= RECENT_JUMP_FRAME_WINDOW
+
+        // 判断“动作切换 + 过路口距离跃升”（同时支持同帧、先切动作后报距离、先距离跃升后切动作、短距离连续路口）
+        var passedJunctionOnManeuverChange = false
+        if (update.currentLaneGuidanceIndex != null || update.laneGuidanceTotalCount == 0 || isTransientState) {
+            clearJumpTrackersLocked()
+        } else if (maneuverChanged) {
+            when {
+                sameFrameDistanceJump -> {
+                    passedJunctionOnManeuverChange = true
+                    clearJumpTrackersLocked()
+                }
+                hasUnconsumedRecentJump -> {
+                    passedJunctionOnManeuverChange = true
+                    clearJumpTrackersLocked()
+                }
+                update.distanceToNextManeuverMeters == null -> {
+                    // 先切动作、距离在后续帧到达：以切换前最后一帧距离为基准，容忍微抖等待最多 3 帧
+                    pendingManeuverJumpClear = true
+                    pendingManeuverJumpBaseMeters = prevDistanceToNextMeters
+                    pendingManeuverJumpDeadlineSeq = routeGuidanceFrameSeq + PENDING_JUMP_WAIT_FRAMES
+                }
+                else -> {
+                    // 动作切换且同帧已给出新距离，但并非过路口跃升（如路口前动作细化、距离继续缩短）
+                    clearJumpTrackersLocked()
+                }
+            }
+        } else if (pendingManeuverJumpClear) {
+            val newDist = update.distanceToNextManeuverMeters
+            if (newDist != null) {
+                if (isJunctionDistanceJump(pendingManeuverJumpBaseMeters, newDist)) {
+                    passedJunctionOnManeuverChange = true
+                    clearJumpTrackersLocked()
+                } else {
+                    val dropFromBase = if (pendingManeuverJumpBaseMeters >= 0L) {
+                        pendingManeuverJumpBaseMeters - newDist
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    // 轻微定位修正/抖动不提前取消等待；仅明确持续接近或超过等待窗口才取消
+                    val isSmallJitter = pendingManeuverJumpBaseMeters >= 0L &&
+                        abs(newDist - pendingManeuverJumpBaseMeters) <= JITTER_TOLERANCE_METERS &&
+                        routeGuidanceFrameSeq <= pendingManeuverJumpDeadlineSeq
+                    if (!isSmallJitter || dropFromBase > JITTER_TOLERANCE_METERS) {
+                        clearJumpTrackersLocked()
+                    }
+                }
+            } else if (routeGuidanceFrameSeq > pendingManeuverJumpDeadlineSeq) {
+                clearJumpTrackersLocked()
+            }
+        }
+
+        // 记录/刷新车道总数元数据
+        val incomingTotalCount = update.laneGuidanceTotalCount
+        if (incomingTotalCount != null) {
+            laneGuidanceTotalCount = incomingTotalCount
+        }
+
+        val prevLaneIndex = currentLaneGuidanceIndex
+        // 同 maneuver 长直路经过多个中间路口时：若距离上次明确确认车道已前进 >=400m 且距下个转向动作仍 >400m，
+        // 此时收到携带车道总数元数据却不再续订 currentLaneGuidanceIndex / shownInApp=true 的帧，判定已离开中间路口并清旧车道
+        val passedIntermediateJunctionSameManeuver = !maneuverChanged &&
+            !isTransientState &&
+            currentLaneGuidanceIndex >= 0 &&
+            update.currentLaneGuidanceIndex == null &&
+            update.laneGuidanceShownInApp != true &&
+            incomingTotalCount != null &&
+            incomingTotalCount > 0 &&
+            update.distanceToNextManeuverMeters != null &&
+            laneConfirmedAtDistanceMeters > 0L &&
+            update.distanceToNextManeuverMeters > INTERMEDIATE_JUNCTION_FAR_TURN_METERS &&
+            (laneConfirmedAtDistanceMeters - update.distanceToNextManeuverMeters) >= INTERMEDIATE_JUNCTION_TRAVEL_METERS
+
+        // 判断车道总数缩减导致旧索引越界失效
+        val laneIndexOutOfRangeByTotal = incomingTotalCount != null &&
+            incomingTotalCount > 0 &&
+            update.currentLaneGuidanceIndex == null &&
+            currentLaneGuidanceIndex >= incomingTotalCount
 
         when {
-            update.laneGuidanceTotalCount == 0 -> {
-                currentLaneGuidanceIndex = -1
-                laneGuidanceShownInApp = false
-                laneGuidances.clear()
-            }
-            isReroutingOrLoading -> {
-                currentLaneGuidanceIndex = -1
-                laneGuidanceShownInApp = false
+            incomingTotalCount == 0 -> {
+                clearLaneStateLocked(clearCache = true, reason = "total_count_zero")
             }
             update.currentLaneGuidanceIndex != null -> {
-                currentLaneGuidanceIndex = update.currentLaneGuidanceIndex
-                laneGuidanceShownInApp = when (update.laneGuidanceShownInApp) {
-                    false -> false
-                    true -> true
-                    null -> if (laneGuidanceShownInApp == false) null else laneGuidanceShownInApp
+                val newLaneIdx = update.currentLaneGuidanceIndex
+                if (laneGuidanceTotalCount > 0 && newLaneIdx >= laneGuidanceTotalCount) {
+                    clearLaneStateLocked(clearCache = false, reason = "index_out_of_range")
+                } else {
+                    val isNewLaneIndex = newLaneIdx != prevLaneIndex
+                    currentLaneGuidanceIndex = newLaneIdx
+                    // 相同索引省略 shownInApp 时严格继承原显隐态（不会将已隐藏 false 误翻为显示）；
+                    // 切换到新索引且省略 shownInApp 时才自动解除隐藏。
+                    laneGuidanceShownInApp = when (update.laneGuidanceShownInApp) {
+                        false -> false
+                        true -> true
+                        null -> if (isNewLaneIndex && laneGuidanceShownInApp == false) null else laneGuidanceShownInApp
+                    }
+                    // 手机显式激活/续订该索引时，从收件箱提交最新缓存到 activeLaneGuidance
+                    val cached = laneGuidances[newLaneIdx]
+                    if (cached != null) {
+                        activeLaneGuidance = cached
+                    } else if (isNewLaneIndex) {
+                        activeLaneGuidance = null
+                    }
+                    bindLaneToCurrentManeuverLocked()
+                    if (distanceToNextManeuverMeters >= 0L) {
+                        laneConfirmedAtDistanceMeters = distanceToNextManeuverMeters
+                    }
+                    lastLaneClearReason = ""
                 }
             }
             passedJunctionOnManeuverChange -> {
-                currentLaneGuidanceIndex = -1
-                laneGuidanceShownInApp = false
+                clearLaneStateLocked(clearCache = false, reason = "maneuver_junction_jump")
+            }
+            laneIndexOutOfRangeByTotal -> {
+                clearLaneStateLocked(clearCache = false, reason = "total_count_shrunk")
+            }
+            passedIntermediateJunctionSameManeuver -> {
+                clearLaneStateLocked(clearCache = false, reason = "same_maneuver_intermediate_junction")
             }
             update.laneGuidanceShownInApp == false -> {
                 laneGuidanceShownInApp = false
+                lastLaneClearReason = "shown_in_app_false"
             }
             update.laneGuidanceShownInApp == true -> {
                 laneGuidanceShownInApp = true
+                if (distanceToNextManeuverMeters >= 0L) {
+                    laneConfirmedAtDistanceMeters = distanceToNextManeuverMeters
+                }
+                lastLaneClearReason = ""
             }
         }
         update.sourceName?.let { sourceName = it }
@@ -172,13 +289,22 @@ class CarPlayNavigationStateAssembler(
     fun onManeuverUpdate(maneuver: CarPlayManeuverUpdate): CarPlayHudSnapshot? = synchronized(lock) {
         if (maneuver.index < 0) return null
         if (maneuver.index == 0) {
+            // 预推下一段动作索引 0 时，保留当前正在使用的非 0 索引动作，防止主箭头复用旧值却丢失 maneuverType 与路名
+            val activeKey = currentManeuverIndex
+            val activeCached = if (activeKey > 0) maneuvers[activeKey] else null
             maneuvers.clear()
+            if (activeCached != null) {
+                maneuvers[activeKey] = activeCached
+            }
         }
         if (maneuvers.size >= MAX_CACHED_ITEMS && !maneuvers.containsKey(maneuver.index)) {
-            val oldest = maneuvers.keys.firstOrNull()
+            val oldest = maneuvers.keys.firstOrNull { it != currentManeuverIndex } ?: maneuvers.keys.firstOrNull()
             if (oldest != null) maneuvers.remove(oldest)
         }
         maneuvers[maneuver.index] = maneuver
+        if (laneBoundManeuverIndex == maneuver.index && laneBoundManeuverType < 0 && maneuver.maneuverType >= 0) {
+            laneBoundManeuverType = maneuver.maneuverType
+        }
         if (guidanceState.isGuiding && currentManeuverIndex == maneuver.index) {
             return rebuildSnapshotLocked()
         }
@@ -186,25 +312,43 @@ class CarPlayNavigationStateAssembler(
     }
 
     /**
-     * 处理 `0x5204 LaneGuidanceInformation` 帧；若命中当前激活的 laneIndex，立即刷新车道快照。
+     * 处理 `0x5204 LaneGuidanceInformation` 帧；将待激活缓存与正在展示的车道组分离，避免乱序或预推索引 0 误伤现有车道。
      */
     fun onLaneGuidanceUpdate(laneGuidance: CarPlayLaneGuidanceUpdate): CarPlayHudSnapshot? = synchronized(lock) {
         if (laneGuidance.index < 0) return null
-        if (laneGuidance.index == 0) {
-            // 预推下一段索引 0 时，保留当前正在展示的非 0 索引缓存，防止下一秒距离更新瞬间把车道打空
-            val activeKey = currentLaneGuidanceIndex
-            val activeCached = if (activeKey > 0) laneGuidances[activeKey] else null
-            laneGuidances.clear()
-            if (activeCached != null) {
-                laneGuidances[activeKey] = activeCached
-            }
-        }
         if (laneGuidances.size >= MAX_CACHED_ITEMS && !laneGuidances.containsKey(laneGuidance.index)) {
             val oldest = laneGuidances.keys.firstOrNull { it != currentLaneGuidanceIndex } ?: laneGuidances.keys.firstOrNull()
             if (oldest != null) laneGuidances.remove(oldest)
         }
         laneGuidances[laneGuidance.index] = laneGuidance
-        if (guidanceState.isGuiding && currentLaneGuidanceIndex == laneGuidance.index) {
+
+        if (currentLaneGuidanceIndex != laneGuidance.index) {
+            return null
+        }
+
+        // 若正在展示索引 0 的已确认车道且未处于动作切换待确认期，再次收到内容不同的 index=0 视为下一批预推，
+        // 仅暂存至 laneGuidances[0]，待 0x5201 显式续订 currentLaneGuidanceIndex=0 时再切换，不提前篡改当前车道。
+        val isPrefetchOverwriteOfActiveZero = laneGuidance.index == 0 &&
+            activeLaneGuidance != null &&
+            !pendingManeuverJumpClear &&
+            !isTransientGuidanceState(guidanceState) &&
+            laneBoundManeuverIndex == currentManeuverIndex
+        if (isPrefetchOverwriteOfActiveZero) {
+            return null
+        }
+
+        // 命中当前等待展示或动作切换后的新车道组：提交生效并取消旧路口过境清理挂起
+        activeLaneGuidance = laneGuidance
+        if (pendingManeuverJumpClear) {
+            clearJumpTrackersLocked()
+        }
+        bindLaneToCurrentManeuverLocked()
+        if (distanceToNextManeuverMeters >= 0L) {
+            laneConfirmedAtDistanceMeters = distanceToNextManeuverMeters
+        }
+        lastLaneClearReason = ""
+
+        if (guidanceState.isGuiding && !isTransientGuidanceState(guidanceState)) {
             return rebuildSnapshotLocked()
         }
         return null
@@ -217,39 +361,65 @@ class CarPlayNavigationStateAssembler(
             return if (wasActive) latestSnapshot else null
         }
 
-        val maneuver = if (currentManeuverIndex >= 0) maneuvers[currentManeuverIndex] else null
-        val leftHandTraffic = maneuver?.drivingSide == 1
+        val isTransientState = isTransientGuidanceState(guidanceState)
+        val cachedManeuver = if (currentManeuverIndex >= 0) maneuvers[currentManeuverIndex] else null
         val sameResolvedManeuver = currentManeuverIndex >= 0 && currentManeuverIndex == lastResolvedManeuverIndex
-        val tbtArrowId = if (maneuver != null && maneuver.maneuverType >= 0) {
-            val mapped = CarPlayTbtMapper.mapManeuverType(maneuver.maneuverType, leftHandTraffic = leftHandTraffic)
+        val effectiveManeuver = cachedManeuver ?: if (sameResolvedManeuver) lastResolvedManeuver else null
+        val leftHandTraffic = effectiveManeuver?.drivingSide == 1
+
+        // 提前算出本帧允许显示的车道集合：这样即使正在等待新 0x5202 到达，也能立刻下发明确的“撤销旧车道”更新
+        val effectiveLaneArrows = computeEffectiveLaneArrowsLocked(
+            isTransientState = isTransientState,
+            currentManeuverType = effectiveManeuver?.maneuverType ?: -1,
+        )
+
+        val tbtArrowId = if (effectiveManeuver != null && effectiveManeuver.maneuverType >= 0) {
+            val mapped = CarPlayTbtMapper.mapManeuverType(effectiveManeuver.maneuverType, leftHandTraffic = leftHandTraffic)
             if (mapped > 0) {
                 lastResolvedManeuverIndex = currentManeuverIndex
+                lastResolvedManeuver = effectiveManeuver
                 mapped
             } else {
                 // 未知转向类型绝不伪造直行或沿用上一路口箭头：若此前有活跃指引则清屏
                 val wasActive = latestSnapshot.active
                 lastResolvedManeuverIndex = -1
+                lastResolvedManeuver = null
                 latestSnapshot = CarPlayHudSnapshot()
                 return if (wasActive) latestSnapshot else null
             }
         } else {
             // 仅允许同一 maneuverIndex 的增量帧复用历史箭头；
-            // 路口切换后若新 0x5202 尚未到达（正常乱序窗口通常为数十毫秒），严格对齐领克原厂 CpNaviApiImpl.updateRouteGuidance：
-            // 跳过本次推送（return null）静待 0x5202 到达后原子刷新，既不将旧箭头错配给新路口距离，也不向 VHAL 误发 naviStatus=0 导致仪表卡片闪退！
+            // 路口切换后若新 0x5202 尚未到达（正常乱序窗口通常为数十毫秒）：
+            // - 若本帧已明确撤销了上一帧仍在显示的车道（如 totalCount=0 / shownInApp=false / 过路口 / 重算），
+            //   立即发出仅清空车道的快照更新（保持原 TBT 卡片不闪退），绝不吞掉撤销车道指令！
+            // - 否则静默等待新 0x5202 到达后原子刷新。
             if (sameResolvedManeuver && latestSnapshot.active && latestSnapshot.tbtArrowId > 0) {
                 latestSnapshot.tbtArrowId
             } else if (guidanceState == CarPlayRouteGuidanceState.REROUTING) {
                 lastResolvedManeuverIndex = -1
+                lastResolvedManeuver = null
                 109
             } else {
                 lastResolvedManeuverIndex = -1
+                lastResolvedManeuver = null
+                if (latestSnapshot.active && latestSnapshot.laneArrows.isNotEmpty() && effectiveLaneArrows.isEmpty()) {
+                    val laneClearedSnap = latestSnapshot.copy(
+                        laneArrows = emptyList(),
+                        activeLaneGuidanceIndex = -1,
+                        laneClearReason = lastLaneClearReason.ifBlank { "lane_revoked_while_waiting_maneuver" },
+                    )
+                    latestSnapshot = laneClearedSnap
+                    return laneClearedSnap
+                }
                 return null
             }
         }
 
         val nextRoad = when {
-            maneuver != null && maneuver.afterManeuverRoadName.isNotBlank() -> maneuver.afterManeuverRoadName
-            maneuver != null && maneuver.description.isNotBlank() -> maneuver.description
+            effectiveManeuver != null && effectiveManeuver.afterManeuverRoadName.isNotBlank() ->
+                effectiveManeuver.afterManeuverRoadName
+            effectiveManeuver != null && effectiveManeuver.description.isNotBlank() ->
+                effectiveManeuver.description
             currentRoadName.isNotBlank() -> currentRoadName
             destinationName.isNotBlank() -> destinationName
             else -> ""
@@ -287,22 +457,6 @@ class CarPlayNavigationStateAssembler(
         val remainMeters = distanceRemainingMeters.coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val etaStr = CarPlayTbtMapper.formatNaviEtaString(remainSec, nowMillis = nowMs)
 
-        // 严格尊重 laneGuidanceShownInApp == false；混合车道结合当前转向动作映射为领克 08 原厂单向高亮白名单 ID
-        val allowShowLane = laneGuidanceShownInApp != false
-        val laneArrows = if (currentLaneGuidanceIndex >= 0 && allowShowLane) {
-            val laneUpdate = laneGuidances[currentLaneGuidanceIndex]
-            if (laneUpdate != null && laneUpdate.lanes.isNotEmpty()) {
-                CarPlayTbtMapper.mapLaneGroupIconIds(
-                    lanes = laneUpdate.lanes,
-                    maneuverType = maneuver?.maneuverType ?: -1,
-                )
-            } else {
-                emptyList()
-            }
-        } else {
-            emptyList()
-        }
-
         val naviStatus = if (guidanceState == CarPlayRouteGuidanceState.REROUTING) 2 else 1
         val snap = CarPlayHudSnapshot(
             active = true,
@@ -316,13 +470,93 @@ class CarPlayNavigationStateAssembler(
             remainDistanceMeters = remainMeters,
             remainTimeSeconds = remainSec,
             etaTimeString = etaStr,
-            laneArrows = laneArrows,
+            laneArrows = effectiveLaneArrows,
             sourceName = sourceName,
-            appleManeuverType = maneuver?.maneuverType ?: -1,
+            appleManeuverType = effectiveManeuver?.maneuverType ?: -1,
             leftHandTraffic = leftHandTraffic,
+            activeManeuverIndex = currentManeuverIndex,
+            activeLaneGuidanceIndex = if (effectiveLaneArrows.isNotEmpty()) currentLaneGuidanceIndex else -1,
+            laneClearReason = if (effectiveLaneArrows.isEmpty()) lastLaneClearReason else "",
         )
         latestSnapshot = snap
         return snap
+    }
+
+    private fun computeEffectiveLaneArrowsLocked(
+        isTransientState: Boolean,
+        currentManeuverType: Int,
+    ): List<Int> {
+        if (isTransientState) return emptyList()
+        if (currentLaneGuidanceIndex < 0 || laneGuidanceShownInApp == false) return emptyList()
+        val laneUpdate = activeLaneGuidance ?: laneGuidances[currentLaneGuidanceIndex]?.also { activeLaneGuidance = it }
+        if (laneUpdate == null || laneUpdate.lanes.isEmpty()) return emptyList()
+
+        // 动作已切换到新路口、但旧车道尚未续订或清理时，沿用旧车道确认时绑定的动作类型，绝不拿新动作重算旧车道高亮！
+        val laneManeuverType = if (laneBoundManeuverIndex >= 0 && laneBoundManeuverIndex != currentManeuverIndex) {
+            laneBoundManeuverType
+        } else {
+            if (currentManeuverType >= 0) {
+                laneBoundManeuverIndex = currentManeuverIndex
+                laneBoundManeuverType = currentManeuverType
+                currentManeuverType
+            } else {
+                laneBoundManeuverType
+            }
+        }
+        return CarPlayTbtMapper.mapLaneGroupIconIds(
+            lanes = laneUpdate.lanes,
+            maneuverType = laneManeuverType,
+        )
+    }
+
+    private fun bindLaneToCurrentManeuverLocked() {
+        laneBoundManeuverIndex = currentManeuverIndex
+        laneBoundManeuverType = resolveManeuverTypeForIndexLocked(currentManeuverIndex)
+    }
+
+    private fun resolveManeuverTypeForIndexLocked(maneuverIndex: Int): Int {
+        if (maneuverIndex < 0) return -1
+        maneuvers[maneuverIndex]?.let { if (it.maneuverType >= 0) return it.maneuverType }
+        if (maneuverIndex == lastResolvedManeuverIndex) {
+            lastResolvedManeuver?.let { if (it.maneuverType >= 0) return it.maneuverType }
+        }
+        return -1
+    }
+
+    private fun clearLaneStateLocked(clearCache: Boolean, reason: String) {
+        currentLaneGuidanceIndex = -1
+        laneGuidanceShownInApp = false
+        activeLaneGuidance = null
+        laneBoundManeuverIndex = -1
+        laneBoundManeuverType = -1
+        laneConfirmedAtDistanceMeters = -1L
+        lastLaneClearReason = reason
+        if (clearCache) {
+            laneGuidanceTotalCount = -1
+            laneGuidances.clear()
+        }
+    }
+
+    private fun clearJumpTrackersLocked() {
+        pendingManeuverJumpClear = false
+        pendingManeuverJumpBaseMeters = -1L
+        pendingManeuverJumpDeadlineSeq = 0L
+        recentDistanceJumpSeq = 0L
+    }
+
+    private fun isTransientGuidanceState(state: CarPlayRouteGuidanceState): Boolean =
+        state == CarPlayRouteGuidanceState.REROUTING ||
+            state == CarPlayRouteGuidanceState.LOADING ||
+            state == CarPlayRouteGuidanceState.LOCATING
+
+    private fun isJunctionDistanceJump(fromMeters: Long, toMeters: Long): Boolean {
+        if (fromMeters < 0L || toMeters < 0L) return false
+        val delta = toMeters - fromMeters
+        if (delta >= MANEUVER_JUMP_CLEAR_THRESHOLD_METERS) return true
+        // 城市短距离连续路口（如前路口剩 <=60m，驶过后下一路口距离 70m..150m，跃升 >=40m）
+        return fromMeters <= SHORT_JUNCTION_APPROACH_METERS &&
+            delta >= SHORT_JUNCTION_MIN_DELTA_METERS &&
+            toMeters >= SHORT_JUNCTION_MIN_NEXT_METERS
     }
 
     private fun clearInternalLocked() {
@@ -338,9 +572,17 @@ class CarPlayNavigationStateAssembler(
         distanceToNextManeuverDisplayUnit = null
         currentManeuverIndex = -1
         lastResolvedManeuverIndex = -1
+        lastResolvedManeuver = null
         currentLaneGuidanceIndex = -1
+        laneGuidanceTotalCount = -1
         laneGuidanceShownInApp = null
-        pendingManeuverJumpClear = false
+        activeLaneGuidance = null
+        laneBoundManeuverIndex = -1
+        laneBoundManeuverType = -1
+        laneConfirmedAtDistanceMeters = -1L
+        lastLaneClearReason = ""
+        routeGuidanceFrameSeq = 0L
+        clearJumpTrackersLocked()
         sourceName = ""
         maneuvers.clear()
         laneGuidances.clear()
@@ -348,7 +590,18 @@ class CarPlayNavigationStateAssembler(
 
     companion object {
         private const val MAX_CACHED_ITEMS = 64
-        /** 切换转向动作且到下一转向距离跃升超过该阈值（米）时，判定已驶过旧路口并主动撤下陈旧车道。 */
+        /** 切换转向动作且到下一转向距离跃升达到该阈值（米）时，判定已驶过旧路口并主动撤下陈旧车道。 */
         private const val MANEUVER_JUMP_CLEAR_THRESHOLD_METERS = 150L
+        /** 短距离连续路口判定：旧路口已逼近 <=60m，驶过后距离回升 >=40m 且新路口距离 >=70m。 */
+        private const val SHORT_JUNCTION_APPROACH_METERS = 60L
+        private const val SHORT_JUNCTION_MIN_DELTA_METERS = 40L
+        private const val SHORT_JUNCTION_MIN_NEXT_METERS = 70L
+        /** 距离跃升与动作切换拆帧的关联窗口（帧数）与轻微定位抖动容忍（米）。 */
+        private const val RECENT_JUMP_FRAME_WINDOW = 3L
+        private const val PENDING_JUMP_WAIT_FRAMES = 3L
+        private const val JITTER_TOLERANCE_METERS = 25L
+        /** 同一 maneuver 长直路经过中间路口时，自上次确认车道前进 >=400m 且距下个转向仍 >400m 时响应元数据清理。 */
+        private const val INTERMEDIATE_JUNCTION_TRAVEL_METERS = 400L
+        private const val INTERMEDIATE_JUNCTION_FAR_TURN_METERS = 400L
     }
 }

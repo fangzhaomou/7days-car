@@ -73,8 +73,8 @@ class CarPlayRtspServer(
     private val onAltVideoStreamStateChanged: (Boolean) -> Unit = {},
     private val onAltVideoDataDisconnected: (String) -> Unit = {},
     private val onEventChannelConnected: () -> Unit = {},
-    private val onSessionRecordStarted: () -> Unit = {},
-    private val onIncomingIapMessage: (ByteArray) -> Unit = {},
+    private val onSessionRecordStarted: (sessionId: Long) -> Unit = {},
+    private val onIncomingIapMessage: (sessionId: Long, payload: ByteArray) -> Unit = { _, _ -> },
     private val onDisableBluetoothRequested: (targetMac: String?) -> Unit = {},
 ) {
     private val running = AtomicBoolean(false)
@@ -151,6 +151,7 @@ class CarPlayRtspServer(
     private val videoStreamStarted = AtomicBoolean(false)
     private val altVideoStreamStarted = AtomicBoolean(false)
     private val sessionSeq = AtomicLong(0L)
+    private val activeControlSessionId = AtomicLong(0L)
     private val activeVideoOwnerSessionId = AtomicLong(0L)
     private val activeVideoConnId = AtomicLong(0L)
     private val activeAltVideoOwnerSessionId = AtomicLong(0L)
@@ -192,6 +193,7 @@ class CarPlayRtspServer(
             clientSockets.remove(sock)
         }
         videoStreamStarted.set(false)
+        activeControlSessionId.set(0L)
         activeVideoOwnerSessionId.set(0L)
         val hadAlt = altVideoStreamStarted.getAndSet(false)
         activeAltVideoOwnerSessionId.set(0L)
@@ -257,6 +259,7 @@ class CarPlayRtspServer(
     fun stop() {
         if (!running.getAndSet(false)) return
         videoStreamStarted.set(false)
+        activeControlSessionId.set(0L)
         activeVideoOwnerSessionId.set(0L)
         val hadAlt = altVideoStreamStarted.getAndSet(false)
         activeAltVideoOwnerSessionId.set(0L)
@@ -376,6 +379,7 @@ class CarPlayRtspServer(
                             input = ch.inputStream
                             output = ch.outputStream
                             isEncrypted = true
+                            activeControlSessionId.set(mySessionId)
                             onSessionStateChanged(
                                 RtspSessionState(
                                     controlConnected = true,
@@ -396,6 +400,7 @@ class CarPlayRtspServer(
                             input = ch.inputStream
                             output = ch.outputStream
                             isEncrypted = true
+                            activeControlSessionId.set(mySessionId)
                             onSessionStateChanged(
                                 RtspSessionState(
                                     controlConnected = true,
@@ -630,7 +635,8 @@ class CarPlayRtspServer(
                         writeResponse(output, proto, 200, "OK", cseq, null, ByteArray(0))
                         log("[RTSP] ✅ RECORD 已应答 (会话 #$mySessionId，等待 iPhone 发起视频/音频流)")
                         if (sessionSeq.get() == mySessionId) {
-                            runCatching { onSessionRecordStarted() }
+                            activeControlSessionId.set(mySessionId)
+                            runCatching { onSessionRecordStarted(mySessionId) }
                         }
                         Thread({
                             Thread.sleep(350)
@@ -681,14 +687,19 @@ class CarPlayRtspServer(
                                 val iapBytes = (cmdParams?.get("data") as? ByteArray)
                                     ?: (cmdDict?.get("data") as? ByteArray)
                                 if (iapBytes != null && iapBytes.isNotEmpty()) {
-                                    iapRxCount++
-                                    if (iapRxCount <= 8) {
-                                        val headHex = iapBytes.take(4).joinToString(" ") {
-                                            (it.toInt() and 0xFF).toString(16).uppercase().padStart(2, '0')
+                                    val ownerSession = activeControlSessionId.get()
+                                    if (ownerSession != 0L && ownerSession != mySessionId) {
+                                        log("[RTSP] 忽略已过期旧会话 #$mySessionId 的 iAPSendMessage (当前会话 #$ownerSession)")
+                                    } else {
+                                        iapRxCount++
+                                        if (iapRxCount <= 8) {
+                                            val headHex = iapBytes.take(4).joinToString(" ") {
+                                                (it.toInt() and 0xFF).toString(16).uppercase().padStart(2, '0')
+                                            }
+                                            log("[RTSP] RX iAPSendMessage #$iapRxCount (${iapBytes.size}B, head=$headHex)")
                                         }
-                                        log("[RTSP] RX iAPSendMessage #$iapRxCount (${iapBytes.size}B, head=$headHex)")
+                                        onIncomingIapMessage(mySessionId, iapBytes)
                                     }
-                                    onIncomingIapMessage(iapBytes)
                                 }
                             }
                             else -> {

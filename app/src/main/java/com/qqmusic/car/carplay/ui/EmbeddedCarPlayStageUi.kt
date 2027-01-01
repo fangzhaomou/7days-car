@@ -1,6 +1,7 @@
 package com.qqmusic.car.carplay.ui
 
 import android.annotation.SuppressLint
+import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.SurfaceTexture
 import android.view.MotionEvent
@@ -8,6 +9,13 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -94,24 +102,146 @@ import com.qqmusic.car.ui.CarColors
 import com.qqmusic.car.ui.tactileClickable
 
 /**
+ * CarPlay 视频视口等比居中计算与有效区触摸映射（纯数学可单测）：
+ * - 当视口与视频源宽高比差异 <= 5%（例如 2560×1600 大屏：1.205 vs 1.214 仅差 0.8%）时保持全铺满零黑边；
+ * - 当视口与视频源宽高比差异 > 5%（例如 1700×1600 横中屏：0.743 vs 1.214 差 38.8%）时自动 Fit-Center 等比居中，
+ *   并把 HID 触控坐标精确映射至视频有效显示区、过滤上下/左右黑边上的误触。
+ */
+internal data class CarPlayVideoViewportLayout(
+    val scaleX: Float,
+    val scaleY: Float,
+    val offsetX: Float,
+    val offsetY: Float,
+    val contentWidth: Float,
+    val contentHeight: Float,
+    val letterboxed: Boolean,
+)
+
+internal object CarPlayVideoViewportMath {
+    private const val ASPECT_TOLERANCE_RATIO = 0.05f
+
+    fun computeLayout(
+        viewWidth: Int,
+        viewHeight: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ): CarPlayVideoViewportLayout {
+        if (viewWidth <= 0 || viewHeight <= 0) {
+            return CarPlayVideoViewportLayout(1f, 1f, 0f, 0f, 0f, 0f, letterboxed = false)
+        }
+        val vw = viewWidth.toFloat()
+        val vh = viewHeight.toFloat()
+        if (sourceWidth <= 0 || sourceHeight <= 0) {
+            return CarPlayVideoViewportLayout(1f, 1f, 0f, 0f, vw, vh, letterboxed = false)
+        }
+        val viewAspect = vw / vh
+        val sourceAspect = sourceWidth.toFloat() / sourceHeight.toFloat()
+        val relDiff = abs(viewAspect - sourceAspect) / sourceAspect
+        if (relDiff <= ASPECT_TOLERANCE_RATIO) {
+            return CarPlayVideoViewportLayout(1f, 1f, 0f, 0f, vw, vh, letterboxed = false)
+        }
+        return if (viewAspect < sourceAspect) {
+            // 视口更窄（典型如 1700×1600 横中屏）：宽铺满，高度等比缩小并垂直居中
+            val contentW = vw
+            val contentH = vw / sourceAspect
+            val offY = (vh - contentH) * 0.5f
+            CarPlayVideoViewportLayout(
+                scaleX = 1f,
+                scaleY = contentH / vh,
+                offsetX = 0f,
+                offsetY = offY,
+                contentWidth = contentW,
+                contentHeight = contentH,
+                letterboxed = true,
+            )
+        } else {
+            // 视口更宽：高铺满，宽度等比缩小并水平居中
+            val contentH = vh
+            val contentW = vh * sourceAspect
+            val offX = (vw - contentW) * 0.5f
+            CarPlayVideoViewportLayout(
+                scaleX = contentW / vw,
+                scaleY = 1f,
+                offsetX = offX,
+                offsetY = 0f,
+                contentWidth = contentW,
+                contentHeight = contentH,
+                letterboxed = true,
+            )
+        }
+    }
+
+    /**
+     * 将 TextureView 局部坐标映射到有效视频区坐标；
+     * 若按下点落在 letterbox 黑边外则返回 null（禁止向 iPhone 转发黑边误触）；拖动/抬起时钳制在有效区内。
+     */
+    fun mapTouchToContent(
+        x: Float,
+        y: Float,
+        layout: CarPlayVideoViewportLayout,
+        isDown: Boolean,
+    ): Pair<Float, Float>? {
+        if (layout.contentWidth <= 1f || layout.contentHeight <= 1f) return null
+        val localX = x - layout.offsetX
+        val localY = y - layout.offsetY
+        if (isDown && layout.letterboxed) {
+            if (localX < 0f || localX > layout.contentWidth || localY < 0f || localY > layout.contentHeight) {
+                return null
+            }
+        }
+        return localX.coerceIn(0f, layout.contentWidth) to localY.coerceIn(0f, layout.contentHeight)
+    }
+}
+
+@Immutable
+private data class CarPlayVideoCanvasSlice(
+    val waitingFirstFrame: Boolean = true,
+    val videoStreamReady: Boolean = false,
+    val sourceWidth: Int = 1632,
+    val sourceHeight: Int = 1344,
+)
+
+/**
  * 内嵌无线 CarPlay 零拷贝硬解画布 + USB HID 绝对坐标触控宿主。
- * 采用 TextureView，与车机桌面 Compose 叠层、淡入淡出和羽化边界完美融合无 Z-order 穿透。
+ * 采用 TextureView，与车机桌面 Compose 叠层、淡入淡出和羽化边界完美融合无 Z-order 穿透；
+ * 窄切片订阅首帧与分辨率状态，首帧渲染后不再随 fps/日志触发 Compose 重组。
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 internal fun EmbeddedCarPlayVideoCanvas(
     isLight: Boolean = false,
-    state: EmbeddedCarPlayUiState,
     cornerRadius: Dp = 0.dp,
     backdropColor: Color = if (isLight) Color.White else Color(0xFF0A0D14),
     modifier: Modifier = Modifier,
 ) {
+    val canvasSlice by remember {
+        EmbeddedCarPlayManager.state
+            .map { st ->
+                val srcW = if (st.videoStats.width > 0) st.videoStats.width else st.config.displayPreset.widthPx
+                val srcH = if (st.videoStats.height > 0) st.videoStats.height else st.config.displayPreset.heightPx
+                CarPlayVideoCanvasSlice(
+                    waitingFirstFrame = !st.videoStats.active || st.videoStats.totalFrames == 0L,
+                    videoStreamReady = st.rtspSession.videoStreamReady,
+                    sourceWidth = srcW,
+                    sourceHeight = srcH,
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = CarPlayVideoCanvasSlice())
+
     val activeSurfaceHolder = remember { arrayOfNulls<Surface>(1) }
     val cornerRadiusPx = with(LocalDensity.current) { cornerRadius.coerceAtLeast(0.dp).toPx() }
     val outlineProvider = remember { MutableRoundRectOutlineProvider() }
+    val transformMatrix = remember { Matrix() }
+    val touchActiveState = remember { booleanArrayOf(false) }
+
+    val latestTouchEnabled by rememberUpdatedState(!canvasSlice.waitingFirstFrame && canvasSlice.videoStreamReady)
+    val latestSourceW by rememberUpdatedState(canvasSlice.sourceWidth)
+    val latestSourceH by rememberUpdatedState(canvasSlice.sourceHeight)
 
     DisposableEffect(Unit) {
         onDispose {
+            touchActiveState[0] = false
             val prev = activeSurfaceHolder[0]
             activeSurfaceHolder[0] = null
             if (prev != null) {
@@ -122,9 +252,9 @@ internal fun EmbeddedCarPlayVideoCanvas(
 
     // 首帧护航：切入画面后若尚未解出首帧（如首次关键帧撞上 VPU Port Reconfigure 或 iPhone 处于静态桌面），
     // 按 700ms 节奏自动补发 forceKeyFrame（最多 6 次），确保秒出图永不卡死在加载层！
-    val waitingFirstFrame = !state.videoStats.active || state.videoStats.totalFrames == 0L
-    LaunchedEffect(waitingFirstFrame, state.rtspSession.videoStreamReady) {
-        if (!waitingFirstFrame || !state.rtspSession.videoStreamReady) return@LaunchedEffect
+    val waitingFirstFrame = canvasSlice.waitingFirstFrame
+    LaunchedEffect(waitingFirstFrame, canvasSlice.videoStreamReady) {
+        if (!waitingFirstFrame || !canvasSlice.videoStreamReady) return@LaunchedEffect
         repeat(6) { idx ->
             delay(if (idx == 0) 350L else 750L)
             EmbeddedCarPlayManager.sendForceKeyFrame()
@@ -137,6 +267,15 @@ internal fun EmbeddedCarPlayVideoCanvas(
     val refreshBtnBg = if (isLight) Color(0xFFF5F7FB) else Color.White.copy(alpha = 0.08f)
     val refreshBtnBorder = if (isLight) Color(0x1C0F172A) else Color.White.copy(alpha = 0.16f)
     val refreshBtnText = if (isLight) Color(0xFF0F172A) else Color(0xFFE2E8F0)
+
+    fun applyAspectTransform(view: TextureView, viewW: Int, viewH: Int, srcW: Int, srcH: Int) {
+        val layout = CarPlayVideoViewportMath.computeLayout(viewW, viewH, srcW, srcH)
+        transformMatrix.reset()
+        if (layout.letterboxed) {
+            transformMatrix.setScale(layout.scaleX, layout.scaleY, viewW * 0.5f, viewH * 0.5f)
+        }
+        view.setTransform(transformMatrix)
+    }
 
     // 外层不套标准 RoundedCornerShape.clip（避免 45° 对角线比 Apple Squircle 提前多裁 0.51px），
     // 统一由底层 canvasBaseBg + TextureView 0.85x 宽松粗裁 + 顶层 Apple 连续曲率遮罩精确成型。
@@ -154,10 +293,11 @@ internal fun EmbeddedCarPlayVideoCanvas(
                     outlineProvider.radiusPx = cornerRadiusPx * 0.85f
                     this.outlineProvider = outlineProvider
                     clipToOutline = cornerRadiusPx > 0f
-                    // 圆角裁切时关闭 isOpaque，保证 Mali-G76 Android 11 四角外侧透明透出底色、绝不残留黑角
-                    isOpaque = cornerRadiusPx <= 0f
+                    // 圆角裁切或横中屏等比居中时关闭 isOpaque，保证外角与留白区自然透出底层背景色
+                    isOpaque = false
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                            applyAspectTransform(this@apply, w, h, latestSourceW, latestSourceH)
                             val old = activeSurfaceHolder[0]
                             val surf = Surface(st)
                             activeSurfaceHolder[0] = surf
@@ -168,10 +308,12 @@ internal fun EmbeddedCarPlayVideoCanvas(
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                            applyAspectTransform(this@apply, w, h, latestSourceW, latestSourceH)
                             EmbeddedCarPlayManager.sendForceKeyFrame()
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            touchActiveState[0] = false
                             val prev = activeSurfaceHolder[0]
                             activeSurfaceHolder[0] = null
                             if (prev != null) {
@@ -184,13 +326,45 @@ internal fun EmbeddedCarPlayVideoCanvas(
                     }
 
                     setOnTouchListener { view, ev ->
+                        // 首帧就绪前或视频流未就绪时严禁转发触摸至 iPhone（若中途失活则补发抬手复位）
+                        if (!latestTouchEnabled) {
+                            if (touchActiveState[0] &&
+                                (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL)
+                            ) {
+                                touchActiveState[0] = false
+                                EmbeddedCarPlayManager.onVideoTouch(0f, 0f, view.width.coerceAtLeast(1), view.height.coerceAtLeast(1), false)
+                            }
+                            return@setOnTouchListener true
+                        }
+                        val layout = CarPlayVideoViewportMath.computeLayout(
+                            viewWidth = view.width,
+                            viewHeight = view.height,
+                            sourceWidth = latestSourceW,
+                            sourceHeight = latestSourceH,
+                        )
+                        val contentW = layout.contentWidth.roundToInt().coerceAtLeast(1)
+                        val contentH = layout.contentHeight.roundToInt().coerceAtLeast(1)
                         when (ev.actionMasked) {
-                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                                EmbeddedCarPlayManager.onVideoTouch(ev.x, ev.y, view.width, view.height, true)
+                            MotionEvent.ACTION_DOWN -> {
+                                val mapped = CarPlayVideoViewportMath.mapTouchToContent(ev.x, ev.y, layout, isDown = true)
+                                    ?: return@setOnTouchListener true
+                                touchActiveState[0] = true
+                                EmbeddedCarPlayManager.onVideoTouch(mapped.first, mapped.second, contentW, contentH, true)
+                                true
+                            }
+                            MotionEvent.ACTION_MOVE -> {
+                                if (!touchActiveState[0]) return@setOnTouchListener true
+                                val mapped = CarPlayVideoViewportMath.mapTouchToContent(ev.x, ev.y, layout, isDown = false)
+                                    ?: return@setOnTouchListener true
+                                EmbeddedCarPlayManager.onVideoTouch(mapped.first, mapped.second, contentW, contentH, true)
                                 true
                             }
                             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                EmbeddedCarPlayManager.onVideoTouch(ev.x, ev.y, view.width, view.height, false)
+                                if (!touchActiveState[0]) return@setOnTouchListener true
+                                touchActiveState[0] = false
+                                val mapped = CarPlayVideoViewportMath.mapTouchToContent(ev.x, ev.y, layout, isDown = false)
+                                    ?: (0f to 0f)
+                                EmbeddedCarPlayManager.onVideoTouch(mapped.first, mapped.second, contentW, contentH, false)
                                 true
                             }
                             else -> false
@@ -208,14 +382,13 @@ internal fun EmbeddedCarPlayVideoCanvas(
                 if (view.clipToOutline != wantClip) {
                     view.clipToOutline = wantClip
                 }
-                val wantOpaque = !wantClip
-                if (view.isOpaque != wantOpaque) {
-                    view.isOpaque = wantOpaque
+                if (view.width > 0 && view.height > 0) {
+                    applyAspectTransform(view, view.width, view.height, latestSourceW, latestSourceH)
                 }
             },
         )
 
-        // 首帧解码前极短过渡态（通常 < 150ms），附手动刷新帧按钮，避免任何极端情况下卡死
+        // 首帧解码前极短过渡态（通常 < 150ms），显式拦截遮罩区域触摸，仅放行「刷新画面」按钮
         AnimatedVisibility(
             visible = waitingFirstFrame,
             enter = fadeIn(tween(140)),
@@ -225,7 +398,12 @@ internal fun EmbeddedCarPlayVideoCanvas(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(loadingBg),
+                    .background(loadingBg)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
@@ -885,14 +1063,21 @@ internal fun EmbeddedCarPlayReadyBanner(
 
     Box(
         modifier = modifier
+            .widthIn(max = 420.dp)
             .clip(RoundedCornerShape(20.dp))
             .background(bgBrush)
             .border(1.dp, borderColor, RoundedCornerShape(20.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            )
             .padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // 呼吸绿光图标舱：独立 GPU graphicsLayer 控制呼吸框 alpha，整张横幅 0 重组
             Box(
@@ -917,7 +1102,7 @@ internal fun EmbeddedCarPlayReadyBanner(
             }
 
             Column(
-                modifier = Modifier.widthIn(max = 220.dp),
+                modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(

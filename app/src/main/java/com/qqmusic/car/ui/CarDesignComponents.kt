@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -1337,6 +1339,12 @@ internal fun Modifier.opaqueAmbientSheetBackground(
 /** 标记当前压屏窗容器是否需要自动避让系统状态栏与底部手势栏（全屏/三栏为 true，独立浮窗内为 false）。 */
 internal val LocalEdgeToEdgeSheetInsets = staticCompositionLocalOf { true }
 
+/** 标记当前压屏窗内容区应避让的横向物理边缘安全区（例如三栏音乐在最右时避让 End，中间时为 0）。 */
+internal val LocalEdgeToEdgeSheetHorizontalInsets = staticCompositionLocalOf { WindowInsets(0, 0, 0, 0) }
+
+/** 当上层桌面弹卡（如 CarPlay 设备管理面板）展示时，临时暂停下层音乐区全部 BackHandler，保证返回键优先关闭上层弹卡。 */
+internal val LocalSuppressInnerBackHandler = staticCompositionLocalOf { false }
+
 @Composable
 internal fun CarStackedBottomSheetLayer(
     stackIndex: Int,
@@ -1422,8 +1430,9 @@ internal fun CarStackedBottomSheetLayer(
         }
     }
 
-    // 退场期间保持 BackHandler 启用并消费连按返回事件（防止 160~220ms 退场间隙穿透到下层窗口）；挂起态彻底停用。
-    BackHandler(enabled = !isSuspended && isTopLayer) {
+    // 退场期间保持 BackHandler 启用并消费连按返回事件（防止 160~220ms 退场间隙穿透到下层窗口）；挂起态或上层桌面弹卡打开时暂停。
+    val suppressInnerBack = LocalSuppressInnerBackHandler.current
+    BackHandler(enabled = !isSuspended && !suppressInnerBack && isTopLayer) {
         triggerDismiss(0f)
     }
 
@@ -1554,6 +1563,8 @@ internal fun CarStackedBottomSheetLayer(
     val sheetShape = remember { RoundedCornerShape(sheetCornerDp) }
     val appThemeSpec = currentAppThemeSpec
     val applyEdgeInsets = LocalEdgeToEdgeSheetInsets.current
+    val horizontalEdgeInsets = LocalEdgeToEdgeSheetHorizontalInsets.current
+    val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
     val statusTopInsetDp = if (applyEdgeInsets) {
         WindowInsets.statusBars.union(WindowInsets.displayCutout).asPaddingValues().calculateTopPadding()
     } else {
@@ -1564,6 +1575,9 @@ internal fun CarStackedBottomSheetLayer(
     } else {
         0.dp
     }
+    val horizontalPad = if (applyEdgeInsets) horizontalEdgeInsets.asPaddingValues() else androidx.compose.foundation.layout.PaddingValues(0.dp)
+    val startSafeInsetDp = horizontalPad.calculateStartPadding(layoutDirection)
+    val endSafeInsetDp = horizontalPad.calculateEndPadding(layoutDirection)
 
     BoxWithConstraints(
         modifier = Modifier
@@ -1787,7 +1801,11 @@ internal fun CarStackedBottomSheetLayer(
                             Modifier
                         }
                     )
-                    .padding(bottom = navBottomInsetDp + sheetCornerDp),
+                    .padding(
+                        start = startSafeInsetDp,
+                        end = endSafeInsetDp,
+                        bottom = navBottomInsetDp + sheetCornerDp,
+                    ),
             ) {
                 content(pullScope, isCompact)
 

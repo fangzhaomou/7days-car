@@ -353,55 +353,78 @@ object LynkHudBridgeHostMain {
             val ctor = carPropertyValueCtor ?: return false to "CarPropertyValue 构造器为空"
             val listener = eventListenerObj ?: return false to "ICarPropertyEventListener 为空"
             val errs = ArrayList<String>()
-            var anyWritten = false
+            var writtenMask = 0
+            var skippedMask = 0
 
-            if (tbtBytes != null && (propMask and LynkHudBridgeContract.MASK_TBT) != 0) {
-                runCatching {
-                    val propVal = ctor.newInstance(LynkIpcpNaviProto.PROP_VENDOR_NAVI_TBT_INFO, 0, tbtBytes)
-                    setProp.invoke(iCarProp, propVal, listener)
-                    anyWritten = true
-                }.onFailure { err ->
-                    val cause = err.cause ?: err
-                    errs += "TBT:${cause.javaClass.simpleName}:${cause.message}"
+            if (tbtBytes != null) {
+                if ((propMask and LynkHudBridgeContract.MASK_TBT) != 0) {
+                    runCatching {
+                        val propVal = ctor.newInstance(LynkIpcpNaviProto.PROP_VENDOR_NAVI_TBT_INFO, 0, tbtBytes)
+                        setProp.invoke(iCarProp, propVal, listener)
+                        writtenMask = writtenMask or LynkHudBridgeContract.MASK_TBT
+                    }.onFailure { err ->
+                        val cause = err.cause ?: err
+                        errs += "TBT:${cause.javaClass.simpleName}:${cause.message}"
+                    }
+                } else {
+                    skippedMask = skippedMask or LynkHudBridgeContract.MASK_TBT
                 }
             }
-            if (etaBytes != null && (propMask and LynkHudBridgeContract.MASK_ETA) != 0) {
-                runCatching {
-                    val propVal = ctor.newInstance(LynkIpcpNaviProto.PROP_VENDOR_NAVI_ETA_INFO, 0, etaBytes)
-                    setProp.invoke(iCarProp, propVal, listener)
-                    anyWritten = true
-                }.onFailure { err ->
-                    val cause = err.cause ?: err
-                    errs += "ETA:${cause.javaClass.simpleName}:${cause.message}"
+            if (etaBytes != null) {
+                if ((propMask and LynkHudBridgeContract.MASK_ETA) != 0) {
+                    runCatching {
+                        val propVal = ctor.newInstance(LynkIpcpNaviProto.PROP_VENDOR_NAVI_ETA_INFO, 0, etaBytes)
+                        setProp.invoke(iCarProp, propVal, listener)
+                        writtenMask = writtenMask or LynkHudBridgeContract.MASK_ETA
+                    }.onFailure { err ->
+                        val cause = err.cause ?: err
+                        errs += "ETA:${cause.javaClass.simpleName}:${cause.message}"
+                    }
+                } else {
+                    skippedMask = skippedMask or LynkHudBridgeContract.MASK_ETA
                 }
             }
-            if (laneBytes != null && (propMask and LynkHudBridgeContract.MASK_LANE) != 0) {
-                runCatching {
-                    val propVal = ctor.newInstance(LynkIpcpNaviProto.PROP_VENDOR_NAVI_LANE_INFO, 0, laneBytes)
-                    setProp.invoke(iCarProp, propVal, listener)
-                    anyWritten = true
-                }.onFailure { err ->
-                    val cause = err.cause ?: err
-                    errs += "LANE:${cause.javaClass.simpleName}:${cause.message}"
+            if (laneBytes != null) {
+                if ((propMask and LynkHudBridgeContract.MASK_LANE) != 0) {
+                    runCatching {
+                        val propVal = ctor.newInstance(LynkIpcpNaviProto.PROP_VENDOR_NAVI_LANE_INFO, 0, laneBytes)
+                        setProp.invoke(iCarProp, propVal, listener)
+                        writtenMask = writtenMask or LynkHudBridgeContract.MASK_LANE
+                    }.onFailure { err ->
+                        val cause = err.cause ?: err
+                        errs += "LANE:${cause.javaClass.simpleName}:${cause.message}"
+                    }
+                } else {
+                    skippedMask = skippedMask or LynkHudBridgeContract.MASK_LANE
                 }
             }
 
             // 只要本次活跃写入有任意一个导航属性成功触达车机，即立刻登记清理责任（防止部分写入成功却在异常退出时漏清屏）
-            if (markActiveOnWrite && anyWritten) {
+            if (markActiveOnWrite && writtenMask != 0) {
                 val firstPush = !hasActiveHudPush.getAndSet(true)
                 if (firstPush && errs.isEmpty()) {
                     System.out.println(
                         "LynkHudBridgeHostMain: pushBundle OK " +
-                            "(tbt=${tbtBytes?.size ?: -1}B, eta=${etaBytes?.size ?: -1}B, lane=${laneBytes?.size ?: -1}B)",
+                            "(tbt=${tbtBytes?.size ?: -1}B, eta=${etaBytes?.size ?: -1}B, lane=${laneBytes?.size ?: -1}B, " +
+                            "written=0x${writtenMask.toString(16)}, skipped=0x${skippedMask.toString(16)})",
                     )
                 }
             }
-            return if (errs.isEmpty()) {
-                true to "OK"
-            } else {
-                val msg = errs.joinToString("; ")
-                System.err.println("LynkHudBridgeHostMain: pushBundle failed: $msg")
-                false to msg
+            return when {
+                errs.isNotEmpty() -> {
+                    val msg = errs.joinToString("; ")
+                    System.err.println("LynkHudBridgeHostMain: pushBundle failed: $msg")
+                    false to msg
+                }
+                writtenMask == 0 && skippedMask != 0 -> {
+                    false to "no_writable_prop(skipped=0x${skippedMask.toString(16)})"
+                }
+                skippedMask != 0 -> {
+                    true to "OK_PARTIAL(written=0x${writtenMask.toString(16)},skipped=0x${skippedMask.toString(16)})"
+                }
+                else -> {
+                    true to "OK"
+                }
             }
         }
 

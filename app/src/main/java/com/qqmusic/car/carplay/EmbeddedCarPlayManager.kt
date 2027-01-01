@@ -44,6 +44,7 @@ import com.qqmusic.car.carplay.navi.ClusterMapUrlMode
 import com.qqmusic.car.carplay.navi.HudNaviCardStyle
 import com.qqmusic.car.carplay.navi.LynkClusterMapController
 import com.qqmusic.car.carplay.navi.LynkHudBridgeClient
+import com.qqmusic.car.carplay.navi.SerialConflatedWorker
 import com.qqmusic.car.carplay.rtsp.CarPlayInfoBuilder
 import com.qqmusic.car.carplay.rtsp.CarPlayRtspServer
 import com.qqmusic.car.carplay.rtsp.DisplayPreset
@@ -244,21 +245,36 @@ object EmbeddedCarPlayManager {
     val hudNavi: StateFlow<CarPlayHudSnapshot> = _hudNavi.asStateFlow()
 
     private val naviAssembler = CarPlayNavigationStateAssembler()
+    private sealed interface PendingHudWork {
+        data class Push(
+            val snapshot: CarPlayHudSnapshot,
+            val summary: String,
+            val pushEpoch: Long,
+            val cancelEpoch: Long,
+        ) : PendingHudWork
+
+        data class Clear(
+            val reason: String,
+        ) : PendingHudWork
+    }
+
     @Volatile
     private var hudBridge: LynkHudBridgeClient? = null
     @Volatile
     private var hudDemoJob: Job? = null
     @Volatile
-    private var latestPendingHudPushJob: Job? = null
+    private var hudHeartbeatJob: Job? = null
     @Volatile
     private var clusterMapDemoJob: Job? = null
     @Volatile
     private var clusterKeyFrameGuardJob: Job? = null
     @Volatile
-    private var lastHudLogSummary: String = ""
+    private var lastHudLogKey: String = ""
     @Volatile
     private var lastHudRgLaneLogKey: String = ""
     private val hudDesiredEpoch = AtomicLong(0L)
+    private val hudSessionCancelEpoch = AtomicLong(0L)
+    private val activeRtspSessionId = AtomicLong(0L)
     private val clusterDesiredEpoch = AtomicLong(0L)
     private val clusterVhalEnabledForStream = AtomicBoolean(false)
     private val clusterSurfaceLock = Any()
@@ -266,6 +282,10 @@ object EmbeddedCarPlayManager {
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val hudPushScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + coroutineErrorHandler)
+
+    private val hudWorkWorker = SerialConflatedWorker<PendingHudWork>(hudPushScope) { work ->
+        executeHudWork(work)
+    }
 
     private data class CachedCarPlayArtwork(
         val fileUri: String,
@@ -681,16 +701,20 @@ object EmbeddedCarPlayManager {
                         }
                     }
                 },
-                onSessionRecordStarted = {
+                onSessionRecordStarted = { sessionId ->
+                    activeRtspSessionId.set(sessionId)
                     iap2StartRequested.set(true)
-                    // 每次新会话 RECORD 均强制重置 iAP2-over-Wi-Fi 状态机，防止重叠重连时残留旧会话 detectDone
+                    // 每次新会话 RECORD 均强制重置 iAP2-over-Wi-Fi 状态机，防止重叠重连时残留旧会话 detectDone 与导航状态
                     scheduleIap2OverWifiStart(forceRestart = true)
                 },
-                onIncomingIapMessage = { iapBytes ->
+                onIncomingIapMessage = { sessionId, iapBytes ->
                     iap2WifiScope.launch {
-                        if (stackInitialized) {
-                            iap2WifiSession.onIncomingData(iapBytes)
+                        if (!stackInitialized) return@launch
+                        val currentOwner = activeRtspSessionId.get()
+                        if (currentOwner != 0L && currentOwner != sessionId) {
+                            return@launch
                         }
+                        iap2WifiSession.onIncomingData(iapBytes)
                     }
                 },
                 onDisableBluetoothRequested = { devId ->
@@ -1900,6 +1924,7 @@ object EmbeddedCarPlayManager {
     }
 
     private fun resetNowPlayingOnDisconnect() {
+        activeRtspSessionId.set(0L)
         iap2StartRequested.set(false)
         iap2StartRetryJob?.cancel()
         iap2StartRetryJob = null
@@ -1951,15 +1976,11 @@ object EmbeddedCarPlayManager {
     private fun handleIncomingLaneGuidance(lane: CarPlayLaneGuidanceUpdate) {
         if (!_state.value.config.syncNaviToHud) return
         if (lane.lanes.isNotEmpty()) {
-            val curManType = naviAssembler.currentSnapshot().appleManeuverType
-            val sorted = lane.lanes.sortedBy { it.index }
-            val mappedGroup = CarPlayTbtMapper.mapLaneGroupIconIds(sorted, maneuverType = curManType)
-            val detail = sorted.indices.joinToString(", ") { i ->
-                val info = sorted[i]
-                val mapped = mappedGroup.getOrNull(i) ?: -1
-                "#${info.index}(st=${info.status},ang=${info.angles},hi=${info.highlightAngle})->$mapped"
+            // 仅记录原始 0x5204 协议载荷，不在激活前做可能失准的预映射，避免诊断日志与最终高亮 ID 矛盾
+            val detail = lane.lanes.joinToString(", ") { info ->
+                "#${info.index}(st=${info.status},ang=${info.angles},hi=${info.highlightAngle})"
             }
-            appendLog("[HUD-Lane] 0x5204 idx=${lane.index} man=$curManType lanes=[$detail]")
+            appendLog("[HUD-Lane] 0x5204 idx=${lane.index} raw=[$detail]")
         }
         val snap = naviAssembler.onLaneGuidanceUpdate(lane) ?: return
         dispatchHudSnapshot(snap)
@@ -1968,75 +1989,146 @@ object EmbeddedCarPlayManager {
     private fun dispatchHudSnapshot(snap: CarPlayHudSnapshot) {
         _hudNavi.value = snap
         val myEpoch = hudDesiredEpoch.incrementAndGet()
+        val myCancelEpoch = hudSessionCancelEpoch.get()
         val summary = if (snap.active) snap.toBriefSummary() else ""
-        if (summary != lastHudLogSummary) {
-            lastHudLogSummary = summary
+        val diagKey = snap.toDiagnosticLogKey()
+        if (diagKey != lastHudLogKey) {
+            lastHudLogKey = diagKey
             if (snap.active) {
+                val clearTag = if (snap.laneClearReason.isNotBlank()) ", clear=${snap.laneClearReason}" else ""
                 appendLog(
-                    "[HUD] 收到 CarPlay 导航指引 [st=${snap.naviStatus}, rawMan=${snap.appleManeuverType}, " +
-                        "dist=${snap.nextTurnDistValue}/${snap.nextTurnDistUnit}, lanes=${snap.laneArrows}]",
+                    "[HUD] 分发 CarPlay 导航 [st=${snap.naviStatus}, manIdx=${snap.activeManeuverIndex}, " +
+                        "rawMan=${snap.appleManeuverType}, tbt=${snap.tbtArrowId}, " +
+                        "dist=${snap.nextTurnDistValue}/${snap.nextTurnDistUnit}, " +
+                        "laneIdx=${snap.activeLaneGuidanceIndex}, lanes=${snap.laneArrows}$clearTag]",
                 )
             } else {
-                appendLog("[HUD] CarPlay 导航已结束或等待新路口动作，同步清除 AR-HUD 与仪表显示")
+                appendLog("[HUD] CarPlay 导航已结束，同步清除 AR-HUD 与仪表显示")
             }
         }
-        _state.update {
-            it.copy(
-                hudNaviSummary = summary,
-                hudPushStatusText = if (snap.active) "正在同步：$summary" else "",
-            )
+        _state.update { cur ->
+            val nextPushText = if (snap.active) {
+                cur.hudPushStatusText.takeIf { it.startsWith("已推送至车机") } ?: "正在同步：$summary"
+            } else {
+                ""
+            }
+            if (cur.hudNaviSummary == summary && cur.hudPushStatusText == nextPushText) {
+                cur
+            } else {
+                cur.copy(
+                    hudNaviSummary = summary,
+                    hudPushStatusText = nextPushText,
+                )
+            }
         }
-        latestPendingHudPushJob?.cancel()
-        latestPendingHudPushJob = hudPushScope.launch {
-            val bridge = hudBridge ?: if (contextAttached) {
-                LynkHudBridgeClient(context = appContext, log = ::appendLog).also { hudBridge = it }
-            } else {
-                return@launch
-            }
-            val naviAppType = _state.value.config.hudNaviCardStyle.naviAppType
-            val (ok, detail) = if (snap.active) {
-                bridge.pushSnapshot(
-                    snap,
-                    naviAppType = naviAppType,
-                    stillValid = { hudDesiredEpoch.get() == myEpoch && _state.value.config.syncNaviToHud },
+        if (snap.active) {
+            ensureHudHeartbeatRunning()
+        } else {
+            stopHudHeartbeat()
+        }
+        // 使用单路串行 conflated 消费者提交，绝不 cancel 正在进行的桥接握手或 Binder 写入
+        hudWorkWorker.submit(
+            PendingHudWork.Push(
+                snapshot = snap,
+                summary = summary,
+                pushEpoch = myEpoch,
+                cancelEpoch = myCancelEpoch,
+            ),
+        )
+    }
+
+    private fun ensureHudHeartbeatRunning() {
+        if (hudHeartbeatJob?.isActive == true) return
+        hudHeartbeatJob = scope.launch {
+            while (isActive) {
+                delay(4_000L)
+                val curSnap = _hudNavi.value
+                if (!curSnap.active || !_state.value.config.syncNaviToHud) {
+                    break
+                }
+                hudWorkWorker.submit(
+                    PendingHudWork.Push(
+                        snapshot = curSnap,
+                        summary = curSnap.toBriefSummary(),
+                        pushEpoch = hudDesiredEpoch.get(),
+                        cancelEpoch = hudSessionCancelEpoch.get(),
+                    ),
                 )
-            } else {
-                bridge.clearNavigation("navi_ended")
             }
-            if (hudDesiredEpoch.get() != myEpoch) return@launch
-            val pushText = when {
-                !snap.active -> ""
-                ok && detail.startsWith("stale") -> ""
-                ok -> "已推送至车机：$summary"
-                else -> "车机 VHAL 写入未成功：$detail"
+        }
+    }
+
+    private fun stopHudHeartbeat() {
+        hudHeartbeatJob?.cancel()
+        hudHeartbeatJob = null
+    }
+
+    private suspend fun executeHudWork(work: PendingHudWork) {
+        when (work) {
+            is PendingHudWork.Clear -> {
+                val bridge = hudBridge ?: return
+                bridge.clearNavigation(work.reason)
             }
-            _state.update {
-                it.copy(
-                    hudBridgeReady = bridge.isReady,
-                    hudPushStatusText = pushText,
-                )
-            }
-            if (!ok) {
-                appendLog("[HUD] ⚠️ VHAL 推送失败: $detail")
+
+            is PendingHudWork.Push -> {
+                val bridge = hudBridge ?: if (contextAttached) {
+                    LynkHudBridgeClient(context = appContext, log = ::appendLog).also { hudBridge = it }
+                } else {
+                    return
+                }
+                val naviAppType = _state.value.config.hudNaviCardStyle.naviAppType
+                val (ok, detail) = if (work.snapshot.active) {
+                    bridge.pushSnapshot(
+                        work.snapshot,
+                        naviAppType = naviAppType,
+                        // 仅在会话被明确终止或用户关闭同步开关时中止写入；正常高频新帧到达不中断正在进行的首次建连握手
+                        stillValid = {
+                            hudSessionCancelEpoch.get() == work.cancelEpoch &&
+                                _state.value.config.syncNaviToHud
+                        },
+                    )
+                } else {
+                    bridge.clearNavigation("navi_ended")
+                }
+                if (hudDesiredEpoch.get() != work.pushEpoch) return
+                val pushText = when {
+                    !work.snapshot.active -> ""
+                    ok && detail.startsWith("stale") -> ""
+                    ok && (detail == "OK_NO_LANE_PROP" || detail == "unchanged_no_lane_prop") ->
+                        "已推送至车机（无车道属性写权限）：${work.summary}"
+                    ok -> "已推送至车机：${work.summary}"
+                    else -> "车机 VHAL 写入未成功：$detail"
+                }
+                _state.update { cur ->
+                    if (cur.hudBridgeReady == bridge.isReady && cur.hudPushStatusText == pushText) {
+                        cur
+                    } else {
+                        cur.copy(
+                            hudBridgeReady = bridge.isReady,
+                            hudPushStatusText = pushText,
+                        )
+                    }
+                }
+                if (!ok) {
+                    appendLog("[HUD] ⚠️ VHAL 推送失败: $detail")
+                }
             }
         }
     }
 
     private fun clearHudNavigationState(reason: String) {
         hudDesiredEpoch.incrementAndGet()
-        latestPendingHudPushJob?.cancel()
-        latestPendingHudPushJob = null
+        hudSessionCancelEpoch.incrementAndGet()
+        stopHudHeartbeat()
         hudDemoJob?.cancel()
         hudDemoJob = null
         val clearedSnap = naviAssembler.reset()
         _hudNavi.value = CarPlayHudSnapshot()
-        lastHudLogSummary = ""
+        lastHudLogKey = ""
         lastHudRgLaneLogKey = ""
         _state.update { it.copy(hudNaviSummary = "", hudPushStatusText = "") }
         if (clearedSnap != null || hudBridge != null) {
-            hudPushScope.launch {
-                hudBridge?.clearNavigation(reason)
-            }
+            hudWorkWorker.submit(PendingHudWork.Clear(reason = reason))
         }
     }
 

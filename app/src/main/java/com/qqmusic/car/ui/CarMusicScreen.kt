@@ -32,6 +32,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -98,6 +99,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -452,6 +454,7 @@ fun CarMusicRoot(
         LocalCarPlaySourceStateFlow provides viewModel.carPlaySourceBadgeState,
         LocalSwitchBackToQqMusic provides remember(viewModel) { { viewModel.switchBackToQqMusic() } },
         LocalEdgeToEdgeSheetInsets provides applyWindowInsets,
+        LocalEdgeToEdgeSheetHorizontalInsets provides rootInsets.only(WindowInsetsSides.Horizontal),
         LocalSheetDismissThresholdPct provides shell.sheetDismissThresholdPct,
         LocalPlaybackVisualActive provides (isLifecycleStarted && !isSuspended),
         LocalStageAmbientTargetColor provides ambientTargetColorState,
@@ -572,7 +575,8 @@ fun CarMusicRoot(
                     }
                 }
 
-                BackHandler(enabled = !isSuspended && !directExploreSheetOnly && shell.fullScreenLyricMode) {
+                val suppressInnerBack = LocalSuppressInnerBackHandler.current
+                BackHandler(enabled = !isSuspended && !suppressInnerBack && !directExploreSheetOnly && shell.fullScreenLyricMode) {
                     viewModel.toggleFullScreenLyric()
                 }
 
@@ -938,15 +942,22 @@ fun CarMusicRoot(
                             ) {
                                 Column(modifier = Modifier.fillMaxSize()) {
                                     if ((!externalNavRailProvided || showEmbeddedExploreMenuPill) && launcherLeftRailWidth <= 0.dp) {
-                                        Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                            CompactTopNavBar(
+                                        if (showEmbeddedExploreMenuPill) {
+                                            ClassicEmbeddedMenuTopBar(
                                                 activeTab = shell.activeTab,
-                                                session = session,
-                                                hasUpdateBadge = if (showEmbeddedExploreMenuPill) false else shell.hasUpdateBadge,
-                                                showAvatar = !showEmbeddedExploreMenuPill,
                                                 onSelectTab = viewModel::selectTab,
-                                                onOpenLoginDialog = viewModel::openLoginDialog,
                                             )
+                                        } else {
+                                            Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                CompactTopNavBar(
+                                                    activeTab = shell.activeTab,
+                                                    session = session,
+                                                    hasUpdateBadge = shell.hasUpdateBadge,
+                                                    showAvatar = true,
+                                                    onSelectTab = viewModel::selectTab,
+                                                    onOpenLoginDialog = viewModel::openLoginDialog,
+                                                )
+                                            }
                                         }
                                     }
                                     Box(
@@ -1456,6 +1467,12 @@ private fun FullscreenStageOverlayHost(
         onCycleRepeat = { viewModel.playbackEngine.cycleRepeatMode() },
         leftRailClearance = 0.dp,
         isWideHostScreen = isWideCarScreen,
+        onOpenHomeDrawer = {
+            if (ui.fullScreenLyricMode) {
+                viewModel.toggleFullScreenLyric()
+            }
+            viewModel.selectTab(CarTab.DISCOVER)
+        },
         onOpenCommentsSheet = viewModel::openCommentsSheet,
         onOpenSimilarSheet = viewModel::openSimilarSheet,
         onOpenQueueSheet = viewModel::toggleQueuePanel,
@@ -3206,6 +3223,113 @@ internal fun QueuePanel(
                 preloadedSongMid = playback.preloadedNextSongMid,
                 bottomPadding = bottomPadding,
             )
+        }
+    }
+}
+
+// ---- 经典主页桌面内嵌单胶囊菜单栏（与汽水极简主页「≡ 菜单」视觉 100% 统一） -----
+
+@Composable
+private fun ClassicEmbeddedMenuTopBar(
+    activeTab: CarTab,
+    onSelectTab: (CarTab) -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val orderedTabs = remember {
+        listOf(
+            CarTab.DISCOVER,
+            CarTab.SQUARE,
+            CarTab.SPATIAL,
+            CarTab.SEARCH,
+            CarTab.SETTINGS,
+        )
+    }
+    val isLightPill = currentAppThemeSpec.isLight
+    val pillBg = if (isLightPill) Color(0xECFFFFFF) else Color.Black.copy(alpha = 0.30f)
+    val pillBorder = if (isLightPill) Color(0x1C0F172A) else Color.White.copy(alpha = 0.16f)
+    val pillFg = if (isLightPill) Color(0xFF111827) else Color.White.copy(alpha = 0.92f)
+    val activeChipBg = if (isLightPill) Color(0x162563EB) else Color.White.copy(alpha = 0.18f)
+    val activeChipFg = if (isLightPill) Color(0xFF1D4ED8) else Color.White
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = pillBg,
+            border = BorderStroke(0.75.dp, pillBorder),
+            modifier = Modifier
+                .height(36.dp)
+                .tactileClickable(pressedScale = 0.94f, haptic = true) {
+                    menuExpanded = !menuExpanded
+                },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = if (menuExpanded) Icons.Rounded.Close else Icons.Rounded.Menu,
+                    contentDescription = if (menuExpanded) "收起菜单" else "展开菜单",
+                    tint = pillFg,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = if (menuExpanded) "收起" else "菜单 · ${activeTab.title}",
+                    color = pillFg,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = menuExpanded,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
+            modifier = Modifier.weight(1f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                orderedTabs.forEach { tab ->
+                    val selected = tab == activeTab
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (selected) activeChipBg else pillBg,
+                        border = BorderStroke(0.75.dp, if (selected) activeChipFg.copy(alpha = 0.35f) else pillBorder),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .tactileClickable(pressedScale = 0.94f, haptic = true) {
+                                onSelectTab(tab)
+                                menuExpanded = false
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = tab.title,
+                                color = if (selected) activeChipFg else pillFg,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

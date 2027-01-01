@@ -182,6 +182,7 @@ internal fun EmbeddedMapHostView(
     touchInteractionNonceFlow: StateFlow<Int> = remember { MutableStateFlow(0) },
     naviState: NaviLiveState = NaviLiveState(),
     onRefreshCarLocation: (() -> Pair<Int, Int>?)? = null,
+    onTargetSwitchFailed: ((failedTarget: EmbeddedMapTarget, reason: String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val rawActivity = remember(context) { unwrapActivity(context) }
@@ -380,11 +381,13 @@ internal fun EmbeddedMapHostView(
                 RootVirtualDisplayMapHost(
                     target = target,
                     nativeDpi = nativeDpi,
+                    isDeferred = isSplitHostParked,
                     sessionNonce = rootRetryNonce,
                     controller = controller,
                     onConnectingChanged = { connecting -> rootConnecting = connecting },
                     onVirtualDisplayChanged = { id -> virtualDisplayId = id },
                     onErrorChanged = { err -> rootError = err },
+                    onTargetSwitchFailed = onTargetSwitchFailed,
                     onRetryRequested = {
                         rootError = ""
                         rootRetryNonce += 1
@@ -481,8 +484,14 @@ private fun TaskOrganizerSplitMapHost(
         }
     }
     val latestMeasuredRect by rememberUpdatedState(measuredRect)
+    // 门控首次启动：初始挂起（如首选 CarPlay）时不启动高德；一旦真正需要展示地图即永久触发一次启动，
+    // 启动协程绝不再因后续 isParked 翻转（如中途切回 CarPlay/弹窗）而被 cancel 导致 sessionReady 永久卡在 false。
+    var hasEverUnparked by remember(sessionNonce) { mutableStateOf(!isParked) }
+    if (!isParked && !hasEverUnparked) {
+        hasEverUnparked = true
+    }
     var sessionReady by remember(sessionNonce) { mutableStateOf(false) }
-    var isConnecting by remember(sessionNonce) { mutableStateOf(true) }
+    var isConnecting by remember(sessionNonce) { mutableStateOf(!isParked) }
     var errorText by remember(sessionNonce) { mutableStateOf("") }
 
     LaunchedEffect(isConnecting) { onConnectingChanged(isConnecting) }
@@ -519,11 +528,12 @@ private fun TaskOrganizerSplitMapHost(
         }
     }
 
-    // 首次测得有效屏幕矩形且当前未处于 CarPlay/挂起态时再启动主屏 TaskOrganizer 宿主，
-    // 彻底避免冷启动首选 CarPlay 时原生高德先闪出压盖 CarPlay 再被异步 park。
-    LaunchedEffect(sessionNonce, measuredRect != null, isParked) {
+    // 首次测得有效屏幕矩形且曾经取消挂起后启动主屏 TaskOrganizer 宿主：
+    // 1) 冷启动首选 CarPlay 时 hasEverUnparked=false，绝不提前拉起高德；
+    // 2) 一旦进入启动，不再把 isParked 作为重启 key，且交接成功后立即置 sessionReady=true，杜绝挂起取消卡死。
+    LaunchedEffect(sessionNonce, measuredRect != null, hasEverUnparked) {
         val initialRect = measuredRect ?: return@LaunchedEffect
-        if (isParked || sessionRef.get() != null || disposedRef.get()) return@LaunchedEffect
+        if (!hasEverUnparked || sessionRef.get() != null || disposedRef.get()) return@LaunchedEffect
 
         isConnecting = true
         errorText = ""
@@ -571,13 +581,8 @@ private fun TaskOrganizerSplitMapHost(
             }
             if (latestIsParked) {
                 session.parkAsync()
-            } else {
-                // 二次补焦：确保首帧上屏后领克 SmartBarController 立刻收到焦点变更通知
-                delay(260L)
-                if (!disposedRef.get() && !latestIsParked) {
-                    session.restoreStatusBarAsync()
-                }
             }
+            // 会话交接完成即立刻对外就绪，绝不放在 delay 之后避免任何挂起取消造成永久未就绪
             onDisplayIdChanged(0)
             sessionReady = true
             isConnecting = false
@@ -587,6 +592,15 @@ private fun TaskOrganizerSplitMapHost(
             isConnecting = false
             // 优先无缝回落到虚拟屏引擎，避免阻塞用户正常使用地图
             latestFallback()
+        }
+    }
+
+    // 独立可取消的二次补焦 Effect：确保首帧上屏或从挂起恢复后领克 SmartBarController 收到焦点通知，取消不影响 sessionReady
+    LaunchedEffect(sessionNonce, sessionReady, isParked) {
+        if (!sessionReady || isParked) return@LaunchedEffect
+        delay(260L)
+        if (!disposedRef.get() && !latestIsParked && !latestImeVisible) {
+            sessionRef.get()?.restoreStatusBarAsync()
         }
     }
 
@@ -811,18 +825,28 @@ private fun TaskOrganizerSplitMapHost(
 private fun RootVirtualDisplayMapHost(
     target: EmbeddedMapTarget,
     nativeDpi: Int,
+    isDeferred: Boolean,
     sessionNonce: Int,
     controller: EmbeddedMapHostController,
     onConnectingChanged: (Boolean) -> Unit,
     onVirtualDisplayChanged: (Int) -> Unit,
     onErrorChanged: (String) -> Unit,
+    onTargetSwitchFailed: ((failedTarget: EmbeddedMapTarget, reason: String) -> Unit)?,
     onRetryRequested: () -> Unit,
     onOpenExternalMap: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val hostView = LocalView.current
     val scope = rememberCoroutineScope()
     val latestTarget by rememberUpdatedState(target)
+    val latestOnTargetSwitchFailed by rememberUpdatedState(onTargetSwitchFailed)
+
+    // 首次进入桌面若处于挂起态（如首选内嵌无线 CarPlay），延迟创建虚拟屏，绝不在后台启动或 force-stop 其他高德应用
+    var hasActivatedHost by remember(sessionNonce) { mutableStateOf(!isDeferred) }
+    if (!isDeferred && !hasActivatedHost) {
+        hasActivatedHost = true
+    }
 
     // 会话仅绑定 sessionNonce，切地图源（自带地图 ↔ CarPlay）时复用同一 VirtualDisplay 与 TextureView，零重建、零重绘桌面壳子！
     val sessionRef = remember(sessionNonce) { AtomicReference<RootMapSession?>(null) }
@@ -831,23 +855,32 @@ private fun RootVirtualDisplayMapHost(
     val disposedRef = remember(sessionNonce) { AtomicBoolean(false) }
     val startingRef = remember(sessionNonce) { AtomicBoolean(false) }
 
-    var isConnecting by remember(sessionNonce) { mutableStateOf(true) }
+    var isConnecting by remember(sessionNonce) { mutableStateOf(!isDeferred) }
     var errorText by remember(sessionNonce) { mutableStateOf("") }
     var copiedNotice by remember(sessionNonce) { mutableStateOf(false) }
     var latestWidth by remember(sessionNonce) { mutableIntStateOf(0) }
     var latestHeight by remember(sessionNonce) { mutableIntStateOf(0) }
-    var lastSwitchedKey by remember(sessionNonce) { mutableStateOf("") }
+    var committedTargetKey by remember(sessionNonce) { mutableStateOf("") }
 
     LaunchedEffect(isConnecting) { onConnectingChanged(isConnecting) }
     LaunchedEffect(errorText) { onErrorChanged(errorText) }
 
-    // 同一 VirtualDisplay 内毫秒级热切换前景 Activity（不重建 Surface、不重启守护进程、不杀原车地图/CarPlay 会话）
+    // 同一 VirtualDisplay 内毫秒级热切换前景 Activity（仅在确认切换成功后提交目标键；失败时回调上层回滚并允许重试）
     LaunchedEffect(target.packageName, target.activityName) {
         val targetKey = "${target.packageName}/${target.activityName}"
         val existing = sessionRef.get() ?: return@LaunchedEffect
-        if (targetKey == lastSwitchedKey) return@LaunchedEffect
-        lastSwitchedKey = targetKey
-        existing.switchTargetAsync(target, forceRestart = false)
+        if (targetKey == committedTargetKey) return@LaunchedEffect
+        existing.switchTargetAsync(target, forceRestart = false) { ok, msg ->
+            hostView.post {
+                if (disposedRef.get()) return@post
+                if (ok) {
+                    committedTargetKey = targetKey
+                } else {
+                    android.util.Log.w("RootVirtualDisplayMapHost", "switchTarget failed ($targetKey): $msg")
+                    latestOnTargetSwitchFailed?.invoke(target, msg)
+                }
+            }
+        }
     }
 
     fun releaseCurrentSession() {
@@ -884,8 +917,9 @@ private fun RootVirtualDisplayMapHost(
     }
 
     Box(modifier = modifier) {
-        androidx.compose.runtime.key(sessionNonce) {
-            AndroidView(
+        if (hasActivatedHost) {
+            androidx.compose.runtime.key(sessionNonce) {
+                AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     TextureView(ctx).apply {
@@ -936,12 +970,13 @@ private fun RootVirtualDisplayMapHost(
                                             return@launch
                                         }
                                         result.onSuccess { session ->
-                                            lastSwitchedKey = "${initialTarget.packageName}/${initialTarget.activityName}"
+                                            committedTargetKey = "${initialTarget.packageName}/${initialTarget.activityName}"
                                             session.setOnHostDiedListener {
                                                 post {
                                                     if (!disposedRef.get()) {
                                                         sessionRef.compareAndSet(session, null)
                                                         startingRef.set(false)
+                                                        committedTargetKey = ""
                                                         onVirtualDisplayChanged(-1)
                                                         errorText = "${latestTarget.displayLabel}虚拟屏进程已意外退出，请点重试恢复"
                                                         isConnecting = false
@@ -954,12 +989,20 @@ private fun RootVirtualDisplayMapHost(
                                             ) {
                                                 session.resizeAsync(latestWidth, latestHeight, nativeDpi)
                                             }
-                                            // 若握手期间用户已切到新目标，立即补一次零重建热切
+                                            // 若握手期间用户已切到新目标，立即补一次零重建热切并核对成功回调
                                             val newest = latestTarget
                                             val newestKey = "${newest.packageName}/${newest.activityName}"
-                                            if (newestKey != lastSwitchedKey) {
-                                                lastSwitchedKey = newestKey
-                                                session.switchTargetAsync(newest, forceRestart = false)
+                                            if (newestKey != committedTargetKey) {
+                                                session.switchTargetAsync(newest, forceRestart = false) { ok, msg ->
+                                                    hostView.post {
+                                                        if (disposedRef.get()) return@post
+                                                        if (ok) {
+                                                            committedTargetKey = newestKey
+                                                        } else {
+                                                            latestOnTargetSwitchFailed?.invoke(newest, msg)
+                                                        }
+                                                    }
+                                                }
                                             }
                                             onVirtualDisplayChanged(session.virtualDisplayId)
                                             // 给真地图首帧渲染留出短暂缓冲，避免冷启动白屏闪烁
@@ -1009,11 +1052,12 @@ private fun RootVirtualDisplayMapHost(
                     tv.setOnTouchListener(null)
                 },
             )
+            }
         }
 
         // 启动过渡轻遮罩
         AnimatedVisibility(
-            visible = isConnecting && errorText.isBlank(),
+            visible = hasActivatedHost && isConnecting && errorText.isBlank(),
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(260)),
             modifier = Modifier.fillMaxSize(),

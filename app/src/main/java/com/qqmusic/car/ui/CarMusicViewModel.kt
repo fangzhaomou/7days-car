@@ -990,14 +990,26 @@ class CarMusicViewModel(application: Application) : AndroidViewModel(application
 
     fun openLoginDialog() {
         _uiState.update { it.copy(showLoginDialog = true) }
-        if (_uiState.value.qrPngData == null && !_uiState.value.isQrLoading) {
+        val cur = _uiState.value
+        if (cur.qrPngData == null || (!cur.isQrPolling && !cur.isQrLoading)) {
             startQrLogin()
         }
     }
 
     fun dismissLoginDialog() {
         stopQrPolling()
-        _uiState.update { it.copy(showLoginDialog = false) }
+        _uiState.update {
+            it.copy(
+                showLoginDialog = false,
+                qrPngData = null,
+                isQrLoading = false,
+                isQrPolling = false,
+            )
+        }
+    }
+
+    fun showToast(message: String, durationMs: Long = 2400L) {
+        showFavoriteToast(message, durationMs)
     }
 
     fun openMyPlaylistDetail(disstid: String) {
@@ -2668,7 +2680,7 @@ class CarMusicViewModel(application: Application) : AndroidViewModel(application
     fun stopQrPolling() {
         qrJob?.cancel()
         qrJob = null
-        _uiState.update { it.copy(isQrPolling = false) }
+        _uiState.update { it.copy(isQrPolling = false, isQrLoading = false) }
     }
 
     fun tryRefreshSession() {

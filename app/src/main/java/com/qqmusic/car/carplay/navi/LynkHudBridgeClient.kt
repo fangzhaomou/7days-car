@@ -10,14 +10,161 @@ import com.qqmusic.car.navi.PrivilegedRoute
 import com.qqmusic.car.navi.PrivilegedShellBridge
 import com.qqmusic.car.navi.RootMapHandshakeRegistry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
+
+/**
+ * 纯逻辑 VHAL 导航属性增量去重与独立心跳规划器（纯 JVM 可测）：
+ * - TBT 与 Lane 分别独立记录最近一次成功写入时间，避免每秒距离变化刷掉 Lane 的 4 秒保活计时；
+ * - 严格按照宿主 `propMask` 过滤可写属性，缺少 `MASK_LANE` 时绝不伪造车道写入成功或缓存假字节。
+ */
+internal class HudVhalPushPlanner(
+    private val heartbeatIntervalMs: Long = 4_000L,
+) {
+    data class PushPlan(
+        val sendTbt: ByteArray?,
+        val sendEta: ByteArray?,
+        val sendLane: ByteArray?,
+        val encodedTbt: ByteArray,
+        val encodedEta: ByteArray,
+        val encodedLane: ByteArray,
+        val laneUnsupported: Boolean,
+        val needTbtRefresh: Boolean,
+        val needLaneRefresh: Boolean,
+    ) {
+        val hasAnyPayload: Boolean
+            get() = sendTbt != null || sendEta != null || sendLane != null
+    }
+
+    @Volatile
+    var lastTbtBytes: ByteArray? = null
+        private set
+
+    @Volatile
+    var lastEtaBytes: ByteArray? = null
+        private set
+
+    @Volatile
+    var lastLaneBytes: ByteArray? = null
+        private set
+
+    @Volatile
+    var lastTbtPushElapsedMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastLanePushElapsedMs: Long = 0L
+        private set
+
+    fun plan(
+        tbt: ByteArray,
+        eta: ByteArray,
+        lane: ByteArray,
+        propMask: Int,
+        hasPushedActive: Boolean,
+        nowElapsedMs: Long,
+        snapshotHasLanes: Boolean,
+    ): PushPlan {
+        val canWriteTbt = (propMask and LynkHudBridgeContract.MASK_TBT) != 0
+        val canWriteEta = (propMask and LynkHudBridgeContract.MASK_ETA) != 0
+        val canWriteLane = (propMask and LynkHudBridgeContract.MASK_LANE) != 0
+
+        val needTbtRefresh = hasPushedActive &&
+            canWriteTbt &&
+            (lastTbtPushElapsedMs == 0L || (nowElapsedMs - lastTbtPushElapsedMs) >= heartbeatIntervalMs)
+        val needLaneRefresh = hasPushedActive &&
+            canWriteLane &&
+            (lastLanePushElapsedMs == 0L || (nowElapsedMs - lastLanePushElapsedMs) >= heartbeatIntervalMs)
+
+        val sendTbt = if (canWriteTbt && (needTbtRefresh || lastTbtBytes?.contentEquals(tbt) != true)) tbt else null
+        val sendEta = if (canWriteEta && lastEtaBytes?.contentEquals(eta) != true) eta else null
+        val sendLane = if (canWriteLane && (needLaneRefresh || lastLaneBytes?.contentEquals(lane) != true)) lane else null
+
+        return PushPlan(
+            sendTbt = sendTbt,
+            sendEta = sendEta,
+            sendLane = sendLane,
+            encodedTbt = tbt,
+            encodedEta = eta,
+            encodedLane = lane,
+            laneUnsupported = !canWriteLane && snapshotHasLanes,
+            needTbtRefresh = needTbtRefresh,
+            needLaneRefresh = needLaneRefresh,
+        )
+    }
+
+    fun recordSuccess(plan: PushPlan, nowElapsedMs: Long) {
+        if (plan.sendTbt != null) {
+            lastTbtBytes = plan.encodedTbt
+            lastTbtPushElapsedMs = nowElapsedMs
+        }
+        if (plan.sendEta != null) {
+            lastEtaBytes = plan.encodedEta
+        }
+        if (plan.sendLane != null) {
+            lastLaneBytes = plan.encodedLane
+            lastLanePushElapsedMs = nowElapsedMs
+        }
+    }
+
+    fun reset() {
+        lastTbtBytes = null
+        lastEtaBytes = null
+        lastLaneBytes = null
+        lastTbtPushElapsedMs = 0L
+        lastLanePushElapsedMs = 0L
+    }
+}
+
+/**
+ * 单路串行 conflated 异步消费者：
+ * - 新任务到达时仅覆盖尚未开始执行的排队项，绝不 `cancel()` 正在进行的进程启动、握手或 Binder 写入；
+ * - 消费完成后自动拉取期间积压的最新项继续执行，彻底杜绝高频导航更新导致首连永久中断或漏登记 `hasPushedActive`。
+ */
+internal class SerialConflatedWorker<T>(
+    private val scope: CoroutineScope,
+    private val consumer: suspend (T) -> Unit,
+) {
+    private val channel = Channel<T>(Channel.CONFLATED)
+    private val lock = Any()
+
+    @Volatile
+    private var workerJob: Job? = null
+
+    fun submit(item: T) {
+        ensureStarted()
+        channel.trySend(item)
+    }
+
+    private fun ensureStarted() {
+        if (workerJob?.isActive == true) return
+        synchronized(lock) {
+            if (workerJob?.isActive == true) return
+            workerJob = scope.launch {
+                for (item in channel) {
+                    consumer(item)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        synchronized(lock) {
+            workerJob?.cancel()
+            workerJob = null
+        }
+    }
+}
 
 /**
  * 领克 08 AR-HUD & 液晶仪表 VHAL 导航桥接客户端：
@@ -50,20 +197,16 @@ internal class LynkHudBridgeClient(
     @Volatile
     private var hasActiveClusterShare: Boolean = false
 
-    @Volatile
-    private var lastTbtBytes: ByteArray? = null
-
-    @Volatile
-    private var lastEtaBytes: ByteArray? = null
-
-    @Volatile
-    private var lastLaneBytes: ByteArray? = null
-
-    @Volatile
-    private var lastActivePushElapsedMs: Long = 0L
+    private val pushPlanner = HudVhalPushPlanner(heartbeatIntervalMs = HEARTBEAT_REFRESH_INTERVAL_MS)
 
     val isReady: Boolean
         get() = session?.let { it.vhalReady && it.binder.isBinderAlive } == true
+
+    val propMask: Int
+        get() = session?.propMask ?: 0
+
+    val supportsLaneProp: Boolean
+        get() = (propMask and LynkHudBridgeContract.MASK_LANE) != 0
 
     fun statusDetail(): String = session?.detail ?: "尚未初始化 HUD 桥接"
 
@@ -133,26 +276,27 @@ internal class LynkHudBridgeClient(
 
         val (tbt, eta, lane) = LynkIpcpNaviProto.encodeSnapshot(snapshot, naviAppType = naviAppType)
         val nowElapsed = SystemClock.elapsedRealtime()
-        // 活跃导航期间每 4 秒随常规更新顺手重刷一次 TBT + Lane，防止原车高德后台巡航在路口覆写 VHAL 后 CarPlay 仪表长期脱节
-        val needPeriodicRefresh = hasPushedActive &&
-            (nowElapsed - lastActivePushElapsedMs) >= HEARTBEAT_REFRESH_INTERVAL_MS
-        val sendTbt = if (!needPeriodicRefresh && lastTbtBytes?.contentEquals(tbt) == true) null else tbt
-        val sendEta = if (lastEtaBytes?.contentEquals(eta) == true) null else eta
-        val sendLane = if (!needPeriodicRefresh && lastLaneBytes?.contentEquals(lane) == true) null else lane
-        if (sendTbt == null && sendEta == null && sendLane == null) {
-            return@withLock true to "unchanged"
+        val plan = pushPlanner.plan(
+            tbt = tbt,
+            eta = eta,
+            lane = lane,
+            propMask = host.propMask,
+            hasPushedActive = hasPushedActive,
+            nowElapsedMs = nowElapsed,
+            snapshotHasLanes = snapshot.laneArrows.isNotEmpty(),
+        )
+        if (!plan.hasAnyPayload) {
+            return@withLock true to if (plan.laneUnsupported) "unchanged_no_lane_prop" else "unchanged"
         }
 
         val res = withContext(Dispatchers.IO) {
-            transactPush(host.binder, sendTbt, sendEta, sendLane)
+            transactPush(host.binder, plan.sendTbt, plan.sendEta, plan.sendLane)
         }
         if (res.first) {
             hasPushedActive = true
-            lastTbtBytes = tbt
-            lastEtaBytes = eta
-            lastLaneBytes = lane
-            if (sendTbt != null || sendLane != null) {
-                lastActivePushElapsedMs = nowElapsed
+            pushPlanner.recordSuccess(plan, nowElapsed)
+            if (plan.laneUnsupported) {
+                return@withLock true to "OK_NO_LANE_PROP"
             }
         } else {
             // 部分写入可能已经生效，保守登记清理责任并在宿主失活时重置会话
@@ -290,10 +434,7 @@ internal class LynkHudBridgeClient(
     }
 
     private fun resetByteCache() {
-        lastTbtBytes = null
-        lastEtaBytes = null
-        lastLaneBytes = null
-        lastActivePushElapsedMs = 0L
+        pushPlanner.reset()
     }
 
     companion object {

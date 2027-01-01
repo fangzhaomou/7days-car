@@ -93,6 +93,8 @@ import com.qqmusic.car.ui.SettingsVisualCheckBadge
 import com.qqmusic.car.ui.carModalSolidPalette
 import com.qqmusic.car.ui.currentAppThemeSpec
 import com.qqmusic.car.ui.tactileClickable
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -550,10 +552,21 @@ internal fun LauncherExperimentalSettingsContent(
             )
         }
 
-        // 4. 地图源与无线 CarPlay 联动
-        val embeddedCpState by EmbeddedCarPlayManager.state.collectAsState()
-        val embeddedCpReady = embeddedCpState.isConfiguredReady
-        val embeddedCpCanTakeover = embeddedCpState.readiness.mfiReady && !embeddedCpReady
+        // 4. 地图源与无线 CarPlay 联动（窄切片订阅，避免视频统计与导航日志触发设置页高频重组）
+        val embeddedCpSummary by remember {
+            EmbeddedCarPlayManager.state
+                .map { Triple(it.isConfiguredReady, it.readiness.mfiReady, it.connectionStage.title) }
+                .distinctUntilChanged()
+        }.collectAsState(
+            initial = Triple(
+                EmbeddedCarPlayManager.state.value.isConfiguredReady,
+                EmbeddedCarPlayManager.state.value.readiness.mfiReady,
+                EmbeddedCarPlayManager.state.value.connectionStage.title,
+            ),
+        )
+        val embeddedCpReady = embeddedCpSummary.first
+        val embeddedCpCanTakeover = embeddedCpSummary.second && !embeddedCpReady
+        val embeddedCpStageTitle = embeddedCpSummary.third
         SettingsGroupSection(title = "地图源与无线 CarPlay") {
             Column(
                 modifier = Modifier
@@ -692,7 +705,7 @@ internal fun LauncherExperimentalSettingsContent(
                         )
                         Text(
                             text = when {
-                                embeddedCpReady -> "${embeddedCpState.connectionStage.title} · 可随时恢复原厂"
+                                embeddedCpReady -> "$embeddedCpStageTitle · 可随时恢复原厂"
                                 embeddedCpCanTakeover -> "已检出板载 MFi 3.0 芯片，前往点击一键接管"
                                 else -> "未检测到车机主板正版 MFi 3.0 硬件芯片"
                             },

@@ -96,6 +96,7 @@ internal fun CarPerfFloatingOverlay(
     onResetPeaks: () -> Unit,
     onClose: () -> Unit,
     defaultLeftAnchorPx: Float = -1f,
+    defaultMaxWidthPx: Float = -1f,
 ) {
     // 绝不在全屏 BoxWithConstraints 顶层订阅 1Hz perfFlow！下沉至叶子胶囊，消除每秒全屏 Subcomposition
     val density = LocalDensity.current
@@ -137,11 +138,23 @@ internal fun CarPerfFloatingOverlay(
             with(density) { 16.dp.toPx() }
         }
         val bottomGuardPx = systemBottomInsetPx + marginPx
-        val isCompactHost = maxWidth < 560.dp
-        val expandedWidthDp = (maxWidth - 20.dp).coerceAtMost(420.dp).coerceAtLeast(280.dp)
+        val maxAnchorWidthDp = if (defaultMaxWidthPx > 0f) {
+            with(density) { defaultMaxWidthPx.toDp() }
+        } else {
+            maxWidth - 20.dp
+        }
+        val isCompactHost = maxWidth < 560.dp || maxAnchorWidthDp < 370.dp
+        val expandedWidthDp = minOf(maxWidth - 20.dp, maxAnchorWidthDp)
+            .coerceAtMost(420.dp)
+            .coerceAtLeast(240.dp)
+        val miniWidthDp = minOf(
+            if (isCompactHost) 252.dp else 364.dp,
+            maxAnchorWidthDp.coerceAtLeast(220.dp),
+        )
 
         var cardSize by remember { mutableStateOf(IntSize.Zero) }
         var initialized by remember { mutableStateOf(false) }
+        var hasUserDragged by remember { mutableStateOf(false) }
         var posX by remember { mutableFloatStateOf(0f) }
         var posY by remember { mutableFloatStateOf(defaultTopPx) }
 
@@ -153,15 +166,16 @@ internal fun CarPerfFloatingOverlay(
             return x.coerceIn(marginPx, maxX) to y.coerceIn(minTopPx, maxY)
         }
 
-        // 首次拿到卡片尺寸或用户点击「重置位置」时默认停靠左上角左侧安全位（状态栏下方）
+        // 首次拿到卡片尺寸或用户点击「重置位置」时默认停靠安全位；左右换位时若用户未手动拖离则自动跟随音乐区
         LaunchedEffect(resetPositionNonce) {
             if (resetPositionNonce > 0) {
+                hasUserDragged = false
                 initialized = false
             }
         }
-        LaunchedEffect(cardSize, containerW, containerH, initialized, defaultTopPx, minTopPx, bottomGuardPx, defaultLeftAnchorPx) {
+        LaunchedEffect(cardSize, containerW, containerH, initialized, hasUserDragged, defaultTopPx, minTopPx, bottomGuardPx, defaultLeftAnchorPx) {
             if (cardSize.width > 0 && cardSize.height > 0) {
-                if (!initialized) {
+                if (!initialized || !hasUserDragged) {
                     val initX = if (defaultLeftAnchorPx > 0f) defaultLeftAnchorPx else marginPx
                     val (cx, cy) = clampPosition(initX, defaultTopPx, cardSize)
                     posX = cx
@@ -203,6 +217,7 @@ internal fun CarPerfFloatingOverlay(
                 .pointerInput(containerW, containerH, minTopPx, bottomGuardPx) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
+                        hasUserDragged = true
                         val (nx, ny) = clampPosition(posX + dragAmount.x, posY + dragAmount.y, cardSize)
                         posX = nx
                         posY = ny
@@ -222,6 +237,7 @@ internal fun CarPerfFloatingOverlay(
                     PerfMiniPillHost(
                         perfFlow = perfFlow,
                         compact = isCompactHost,
+                        pillWidth = miniWidthDp,
                         onExpand = onToggleMini,
                         onClose = onClose,
                     )
@@ -244,6 +260,7 @@ internal fun CarPerfFloatingOverlay(
 private fun PerfMiniPillHost(
     perfFlow: StateFlow<AppPerfSnapshot>,
     compact: Boolean,
+    pillWidth: Dp,
     onExpand: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -251,6 +268,7 @@ private fun PerfMiniPillHost(
     PerfMiniPill(
         perf = perf,
         compact = compact,
+        pillWidth = pillWidth,
         onExpand = onExpand,
         onClose = onClose,
     )
@@ -280,6 +298,7 @@ private fun PerfExpandedCardHost(
 private fun PerfMiniPill(
     perf: AppPerfSnapshot,
     compact: Boolean = false,
+    pillWidth: Dp = if (compact) 252.dp else 364.dp,
     onExpand: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -307,7 +326,7 @@ private fun PerfMiniPill(
 
     Surface(
         // 固定胶囊宽度：数值每秒跳动绝不触发宽度抖动、onSizeChanged 或整屏重绘（消除稳态 26ms 慢帧）
-        modifier = Modifier.width(if (compact) 252.dp else 364.dp),
+        modifier = Modifier.width(pillWidth),
         shape = shape,
         color = pillBg,
         shadowElevation = 0.dp,
